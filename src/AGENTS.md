@@ -96,6 +96,7 @@ make bench
 - Comprehensive validation at construction time
 - Numerically stable implementation of PDF/PMF/CDF
 - Error handling for parameter validation
+- `Cdf<T>` (`cdf`, `survival`, `quantile`) for Normal, Gamma, Beta, StudentT, Poisson and Binomial, a separate trait so that a distribution without an accurate CDF does not get a silent default. A new implementation needs reference rows in `tests/gen_special_function_refs.py` and tests in `tests/cdf_quantile.rs`; a wrapper such as `WithMeta` must forward it
 
 **`model.rs`** - Monadic Model Composition
 
@@ -110,6 +111,7 @@ make bench
 - Safe logarithm computation with proper error handling
 - Probability normalization in log space
 - Guard rails against overflow/underflow
+- Special functions: `erf`, `erfc`, `regularized_gamma_p` / `regularized_gamma_q`, `regularized_beta` / `regularized_beta_complement`, `standard_normal_cdf`, `standard_normal_quantile`. Each states its measured accuracy; `tests/special_functions.rs` asserts those bounds against `tests/refs/special_functions.rs`, which `tests/gen_special_function_refs.py` regenerates (mpmath, 50 digits). A change to an algorithm, a bound or a doc figure moves all three together.
 
 ### `runtime/` - Execution Engine
 

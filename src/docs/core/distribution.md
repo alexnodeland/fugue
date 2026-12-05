@@ -187,6 +187,49 @@ if let Some(q) = dist.downcast_ref::<WithMeta<Categorical, Question>>() {
 }
 ```
 
+## Cumulative Probabilities and Quantiles
+
+`log_prob` answers "how dense is the distribution here"; the [`Cdf`] trait answers "how much of it lies below here", and its inverse. It is implemented for `Normal`, `Gamma`, `Beta`, `StudentT`, `Poisson` and `Binomial`:
+
+| Method | Meaning |
+| --- | --- |
+| `cdf(&x)` | `P(X ≤ x)` |
+| `survival(&x)` | `P(X > x)`, computed directly so that a small upper tail keeps its digits |
+| `quantile(p)` | the smallest `x` with `cdf(x) ≥ p`; an error for `p` outside `[0, 1]` |
+
+That is what a credible interval, a tail probability, a p-value or an inverse-CDF draw is made of:
+
+```rust
+# use fugue::*;
+// A Beta(3, 9) posterior for a success rate, e.g. a Beta(1, 1) prior after
+// 2 successes in 10 trials: its central 95% interval, and the probability
+// that the rate is above one half.
+let posterior = Beta::new(3.0, 9.0).unwrap();
+let (lo, hi) = (posterior.quantile(0.025).unwrap(), posterior.quantile(0.975).unwrap());
+assert!(lo < 0.25 && 0.25 < hi);
+assert!((posterior.cdf(&hi) - posterior.cdf(&lo) - 0.95).abs() < 1e-12);
+let above_half = posterior.survival(&0.5);
+assert!(above_half > 0.03 && above_half < 0.04);
+
+// The two-sided 5% critical value of a t-test with 12 degrees of freedom.
+let t = StudentT::new(12.0, 0.0, 1.0).unwrap();
+assert!((t.quantile(0.975).unwrap() - 2.178_812_829_667_229).abs() < 1e-12);
+
+// Counts: the chance of at most 3 events when 7.5 are expected, and the
+// smallest stock level that covers demand 99% of the time.
+let demand = Poisson::new(7.5).unwrap();
+assert!(demand.cdf(&3) < 0.06);
+assert_eq!(demand.quantile(0.99).unwrap(), 15);
+
+// A uniform draw pushed through the quantile function is a draw from the
+// distribution, so a quantile is also a way to sample by inversion.
+let u = 0.3;
+let draw = Gamma::new(2.0, 0.5).unwrap().quantile(u).unwrap();
+assert!((Gamma::new(2.0, 0.5).unwrap().cdf(&draw) - u).abs() < 1e-13);
+```
+
+Both tails are accurate: where `cdf` is within rounding of 1, read the tail from `survival` rather than from `1.0 - cdf`. The building blocks (`erf`, `erfc`, the regularized incomplete gamma and beta functions, the normal quantile) are public in [`core::numerical`](crate::core::numerical), each with its measured accuracy.
+
 ## Evolution Strategy
 
 - **Stable API**: The `Distribution<T>` trait and core distributions are considered stable
