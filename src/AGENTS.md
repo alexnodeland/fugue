@@ -180,6 +180,13 @@ make bench
 - Summary statistic computation
 - Distance function composition
 
+**Exact enumeration** (`enumerate.rs`)
+
+- `enumerate_posterior`: the exact posterior of a model whose sample sites all have finite support
+- Its own interpreter loop over `Model`, so it can stop a run and return an error value; a new `Model` variant must be handled there too
+- Built on `Distribution::support_size` / `support_value`; a wrapper distribution must forward both
+- Refuses continuous and unbounded sites, and caps the number of assignments, with `EnumerationError`
+
 **`diagnostics.rs`** - Validation Tools
 
 - Convergence assessment (R-hat, effective sample size)

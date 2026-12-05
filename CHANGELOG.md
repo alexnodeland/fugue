@@ -192,6 +192,37 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
   code under test, the Poisson and Binomial limits, quadrature of the
   half-normal density, and each sampler's moments and frequencies.
 
+- **Exact inference by enumeration: `enumerate_posterior`**, in
+  `inference::enumerate` and exported at the crate root with `Enumeration`,
+  `Assignment` and `EnumerationError`. For a model whose sample sites all
+  have finite support, `enumerate_posterior(model_fn, max_assignments)` runs
+  the model once for every assignment of values to its sample sites and
+  returns each assignment with its result, its trace and its exact
+  log-weight, the log evidence, and the normalized posterior
+  (`posterior()`, `posterior_by(key)`, `probability_that(predicate)`,
+  `expectation(f)`). It is the reference answer for a small discrete model
+  and a ground truth to test a sampler against. The model may branch, and a
+  distribution may depend on earlier draws; observations and factors may be
+  continuous, since they only weigh an assignment. Values of probability
+  zero are skipped, and a run stops as soon as its weight is zero, so the
+  rest of the model never sees them. Nothing panics and nothing is
+  approximated: a continuous or unbounded sample site is
+  `EnumerationError::InfiniteSupport` with the site's address, more than
+  `max_assignments` runs (or one site listing more values than that) is
+  `TooManyAssignments`, and zero evidence, an infinite weight, a reused
+  sample address and a model that changes between runs each have their own
+  variant.
+- **A distribution can list a finite support:
+  `Distribution::support_size` and `Distribution::support_value`**, two
+  methods with defaults (`None`), so existing implementations of
+  `Distribution` compile unchanged. `support_size()` is the number of values
+  in a finite support and `support_value(i)` the `i`-th of them, produced
+  one at a time so that a large support is never held in memory. `Bernoulli`,
+  `Categorical`, `Binomial` and `DiscreteUniform` implement them, `WithMeta`
+  forwards them, and a distribution of your own becomes enumerable by
+  implementing them. Continuous distributions and unbounded counts such as
+  `Poisson` keep the default.
+
 ## [0.2.4] - 2026-10-08
 
 ### Performance

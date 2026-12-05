@@ -201,6 +201,36 @@ let samples = abc_scalar_summary(
 );
 ```
 
+### `enumerate.rs` - Exact Enumeration
+
+- `enumerate_posterior`: the exact posterior of a model whose sample sites all have finite support
+- Runs the model once per assignment, weighs each by its joint probability and normalizes; no sampling, no approximation
+- Refuses a continuous or unbounded sample site (`EnumerationError::InfiniteSupport`) and caps the number of assignments (`EnumerationError::TooManyAssignments`)
+- A reference answer for small discrete models, and a ground truth to test a sampler against
+
+```rust
+use fugue::*;
+
+// Is the coin biased, given 7 heads in 8 flips?
+let model = || {
+    sample(addr!("biased"), Bernoulli::new(0.1).unwrap()).bind(|biased| {
+        let p = if biased { 0.9 } else { 0.5 };
+        observe(addr!("heads"), Binomial::new(8, p).unwrap(), 7u64).map(move |_| biased)
+    })
+};
+let exact = enumerate_posterior(model, 1_000).unwrap();
+
+let p_biased = exact.probability_that(|&biased| biased);  // exact, to rounding
+let log_evidence = exact.log_evidence();                   // ln P(7 heads in 8)
+assert!(p_biased > 0.5 && log_evidence < 0.0);
+for assignment in exact.assignments() {
+    // Each assignment's result, trace, log-weight and posterior probability.
+    let _ = (assignment.value(), assignment.trace(), assignment.log_weight(), assignment.probability());
+}
+```
+
+A sample site is enumerable when its distribution lists a finite support through `Distribution::support_size` and `Distribution::support_value` (`Bernoulli`, `Categorical`, `Binomial`, `DiscreteUniform`, a `WithMeta` around one, or your own). Observations and factors may be continuous: they only weigh an assignment.
+
 ### `diagnostics.rs` - Convergence Assessment
 
 **Key Functions:**
@@ -382,6 +412,7 @@ Production-ready implementations include:
 - **SMC**: Systematic resampling with particle rejuvenation
 - **VI**: Mean-field approximation with reparameterized gradients
 - **ABC**: Rejection sampling and SMC variants
+- **Exact enumeration**: the exact posterior and evidence of a finite discrete model
 - **Diagnostics**: R-hat, ESS, Geweke tests, and validation frameworks
 
 ## Extension Points
