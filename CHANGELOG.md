@@ -224,6 +224,37 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
   implementing them. Continuous distributions and unbounded counts such as
   `Poisson` keep the default.
 
+- **Conjugate marginals and posteriors from sufficient statistics, and the
+  Gamma–Exponential family.** The Normal–Normal, Normal-Inverse-Gamma and
+  Gamma–Poisson helpers took the observations, so code that keeps running
+  statistics per group (a collapsed mixture, a stream) had to keep the data
+  as well. Each now has a `*_from_stats` form, in `core::conjugate` and at
+  the crate root:
+  `normal_normal_log_marginal_from_stats` / `normal_normal_posterior_from_stats`
+  and `normal_inverse_gamma_log_marginal_from_stats` /
+  `normal_inverse_gamma_posterior_from_stats` take a `NormalStats` (count,
+  mean, sum of squared deviations about the mean; built by `from_data`,
+  `new`, or `from_sums` for raw `n, Σx, Σx²`, and pooled by `merge`);
+  `gamma_poisson_log_marginal_from_stats` / `gamma_poisson_posterior_from_stats`
+  take a `PoissonStats` (total count, total **exposure**, log base measure),
+  which also covers counts observed over unequal exposures,
+  `xᵢ ~ Poisson(λ·tᵢ)`. New with both forms:
+  `gamma_exponential_log_marginal` / `gamma_exponential_posterior` and their
+  `_from_stats` versions on `(n, Σx)`, for Exponential waiting times with a
+  `Gamma(shape, rate)` rate. The Beta and Dirichlet helpers already took
+  counts; the module docs now list every family's statistics in one table.
+  Nothing existing changes: the slice functions keep their signatures and
+  return the same values bit for bit, because both forms evaluate one kernel
+  and the slice form still centres each observation on the prior mean before
+  averaging. `NormalStats` stores the
+  spread about the mean because `Σx² − n·x̄²` cancels; `from_sums` documents
+  the cost. Tested: the two forms against each other on random data with the
+  statistics accumulated independently (raw sums and a Welford update);
+  closed forms (Normal, Student-t, the bivariate normal, negative binomial
+  with exposure, Lomax, hand-computed two-point values); numerical
+  integration for the exposure and Exponential cases; chain rule over every
+  split; and offsets of 10⁹ and scale ratios of 10²⁰⁰.
+
 ## [0.2.4] - 2026-10-08
 
 ### Performance

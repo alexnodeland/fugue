@@ -2,7 +2,7 @@
 use crate::addr;
 use crate::core::distribution::{Distribution, Gamma, LogF64};
 use crate::core::model::{factor, pure, sample, sequence_vec, Model, ModelExt};
-use crate::core::numerical::log_sum_exp;
+use crate::core::numerical::{log_sum_exp, nan_to_neg_inf};
 use crate::error::{ErrorCode, FugueError, FugueResult};
 use rand::distributions::Open01;
 use rand::{Rng, RngCore};
@@ -823,9 +823,14 @@ pub fn dirichlet_log_predictive(alpha: &[f64], counts: &[u64]) -> FugueResult<Ve
 //
 // Normal data with a Normal prior on the mean (known variance), Normal data
 // with a Normal-Inverse-Gamma prior on mean and variance, and Poisson counts
-// with a Gamma prior on the rate. Same conventions as above: parameters are
-// validated (errors), data outside the support is a `-∞` log-density, and
-// every `lnΓ` difference goes through `ln_gamma_ratio`.
+// or Exponential waiting times with a Gamma prior on the rate. Same
+// conventions as above: parameters are validated (errors), data outside the
+// support is a `-∞` log-density, and every `lnΓ` difference goes through
+// `ln_gamma_ratio`.
+//
+// Each family has two entry points over one kernel: one takes the
+// observations, the other (`*_from_stats`) their sufficient statistics. The
+// kernels are written on the statistics, so the two cannot drift apart.
 // =============================================================================
 
 fn check_finite_location(who: &str, name: &str, value: f64) -> FugueResult<()> {
@@ -885,6 +890,410 @@ fn standardized_stats(data: &[f64], origin: f64, scale: f64) -> Option<(f64, f64
     Some((n, mean, (ss - comp * comp / n).max(0.0)))
 }
 
+/// Sufficient statistics of real-valued data for the Normal conjugate models:
+/// the number of observations `n`, their mean `x̄`, and the sum of squared
+/// deviations about the mean, `Σᵢ (xᵢ − x̄)²`.
+///
+/// The Normal–Normal and Normal-Inverse-Gamma marginals and posteriors depend
+/// on the data through these three numbers only, so code that keeps them per
+/// group (a mixture component, a window of a stream, a leaf of a tree) can
+/// score and update a group without visiting its observations again: see
+/// [`normal_normal_log_marginal_from_stats`],
+/// [`normal_normal_posterior_from_stats`],
+/// [`normal_inverse_gamma_log_marginal_from_stats`] and
+/// [`normal_inverse_gamma_posterior_from_stats`].
+///
+/// The spread is held about the mean, not as `Σᵢ xᵢ²`, because
+/// `Σx² − n·x̄²` cancels: with the data near `10⁶` and a spread of order 1 it
+/// keeps about four digits. Build the statistics with
+/// [`from_data`](Self::from_data) (two passes, no cancellation) when the
+/// observations are at hand, with [`new`](Self::new) from a mean and a sum of
+/// squared deviations kept by a running update, and with
+/// [`from_sums`](Self::from_sums) only when raw sums are all there is.
+/// Two groups combine with [`merge`](Self::merge).
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// let data = [2.0, 4.0, 4.0, 6.0];
+/// let stats = NormalStats::from_data(&data).unwrap();
+/// assert_eq!((stats.n(), stats.mean(), stats.sum_sq_dev()), (4, 4.0, 8.0));
+///
+/// // The same statistics from the raw sums n, Σx and Σx².
+/// assert_eq!(NormalStats::from_sums(4, 16.0, 72.0).unwrap(), stats);
+///
+/// // They are all a marginal likelihood needs.
+/// let from_stats = normal_normal_log_marginal_from_stats(0.0, 3.0, 1.5, stats).unwrap();
+/// let from_data = normal_normal_log_marginal(0.0, 3.0, 1.5, &data).unwrap();
+/// assert!((from_stats - from_data).abs() < 1e-12);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NormalStats {
+    n: u64,
+    mean: f64,
+    sum_sq_dev: f64,
+}
+
+impl NormalStats {
+    /// Statistics from a count, a mean and a sum of squared deviations about
+    /// that mean (`sum_sq_dev = Σᵢ (xᵢ − x̄)²`, which is `(n − 1)` times the
+    /// sample variance).
+    ///
+    /// With `n = 0` the other two arguments are ignored and the result is the
+    /// empty statistics, so a running mean that is `NaN` before the first
+    /// observation needs no special case.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` when `n > 0` and `mean` is not finite
+    /// (`InvalidMean`) or `sum_sq_dev` is negative or not finite
+    /// (`InvalidVariance`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = NormalStats::new(3, 1.5, 0.5).unwrap();
+    /// assert_eq!(stats.n(), 3);
+    /// assert!(NormalStats::new(3, 1.5, -0.5).is_err());
+    /// assert!(NormalStats::new(0, f64::NAN, 0.0).unwrap().is_empty());
+    /// ```
+    pub fn new(n: u64, mean: f64, sum_sq_dev: f64) -> FugueResult<Self> {
+        if n == 0 {
+            return Ok(Self::default());
+        }
+        check_finite_location("NormalStats", "mean", mean)?;
+        if !(sum_sq_dev >= 0.0 && sum_sq_dev.is_finite()) {
+            return Err(FugueError::invalid_parameters(
+                "NormalStats",
+                "Sum of squared deviations must be non-negative and finite",
+                ErrorCode::InvalidVariance,
+            )
+            .with_context("sum_sq_dev", sum_sq_dev.to_string())
+            .with_context("expected", ">= 0.0 and finite"));
+        }
+        Ok(Self {
+            n,
+            mean,
+            sum_sq_dev,
+        })
+    }
+
+    /// Statistics of a slice of observations, in two passes: the mean, then
+    /// the squared deviations about it, so a large common offset costs no
+    /// digits of the spread.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` (`InvalidMean`) if an observation is
+    /// not finite, or the mean or the squared deviations overflow `f64`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = NormalStats::from_data(&[1e9 + 1.0, 1e9 + 2.0, 1e9 + 3.0]).unwrap();
+    /// assert_eq!(stats.mean(), 1e9 + 2.0);
+    /// assert_eq!(stats.sum_sq_dev(), 2.0);
+    /// assert!(NormalStats::from_data(&[]).unwrap().is_empty());
+    /// ```
+    pub fn from_data(data: &[f64]) -> FugueResult<Self> {
+        let (_, mean, sum_sq_dev) = finite_stats("NormalStats", data, 0.0, 1.0)?;
+        Self::new(data.len() as u64, mean, sum_sq_dev).map_err(|_| {
+            // Finite observations whose mean or spread overflows f64.
+            FugueError::invalid_parameters(
+                "NormalStats",
+                "Statistics of the data overflow f64",
+                ErrorCode::InvalidMean,
+            )
+        })
+    }
+
+    /// Statistics from the raw sums `n`, `Σᵢ xᵢ` and `Σᵢ xᵢ²`.
+    ///
+    /// The sum of squared deviations is formed as `Σx² − (Σx)²/n`, which
+    /// cancels when the mean is large against the spread: the result carries
+    /// an absolute error near `10⁻¹⁶·Σx²`. It is clamped at zero. Prefer
+    /// [`from_data`](Self::from_data) or [`new`](Self::new) when the
+    /// observations, or a mean and squared deviations, are available.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` when `n > 0` and `sum` is not finite
+    /// (`InvalidMean`) or `sum_sq` is negative or not finite
+    /// (`InvalidVariance`).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = NormalStats::from_sums(3, 6.0, 14.0).unwrap(); // 1, 2, 3
+    /// assert_eq!((stats.mean(), stats.sum_sq_dev()), (2.0, 2.0));
+    /// ```
+    pub fn from_sums(n: u64, sum: f64, sum_sq: f64) -> FugueResult<Self> {
+        if n == 0 {
+            return Ok(Self::default());
+        }
+        check_finite_location("NormalStats", "sum", sum)?;
+        if !(sum_sq >= 0.0 && sum_sq.is_finite()) {
+            return Err(FugueError::invalid_parameters(
+                "NormalStats",
+                "Sum of squares must be non-negative and finite",
+                ErrorCode::InvalidVariance,
+            )
+            .with_context("sum_sq", sum_sq.to_string())
+            .with_context("expected", ">= 0.0 and finite"));
+        }
+        let mean = sum / n as f64;
+        Self::new(n, mean, (sum_sq - sum * mean).max(0.0))
+    }
+
+    /// The statistics of two groups of observations taken together.
+    ///
+    /// Exact arithmetic would give [`from_data`](Self::from_data) of the
+    /// concatenated observations; the pooled deviations are
+    /// `S₁ + S₂ + (x̄₂ − x̄₁)²·n₁·n₂/(n₁ + n₂)`, a sum of non-negative terms.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let left = NormalStats::from_data(&[1.0, 2.0]).unwrap();
+    /// let right = NormalStats::from_data(&[3.0, 4.0, 5.0]).unwrap();
+    /// let all = NormalStats::from_data(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap();
+    /// let merged = left.merge(&right);
+    /// assert_eq!(merged.n(), 5);
+    /// assert!((merged.mean() - all.mean()).abs() < 1e-12);
+    /// assert!((merged.sum_sq_dev() - all.sum_sq_dev()).abs() < 1e-12);
+    /// ```
+    pub fn merge(&self, other: &Self) -> Self {
+        if self.n == 0 {
+            return *other;
+        }
+        if other.n == 0 {
+            return *self;
+        }
+        let (n1, n2) = (self.n as f64, other.n as f64);
+        let total = n1 + n2;
+        let gap = other.mean - self.mean;
+        Self {
+            n: self.n.saturating_add(other.n),
+            mean: self.mean + gap * (n2 / total),
+            sum_sq_dev: self.sum_sq_dev + other.sum_sq_dev + gap * gap * (n1 * (n2 / total)),
+        }
+    }
+
+    /// The number of observations.
+    pub fn n(&self) -> u64 {
+        self.n
+    }
+
+    /// The mean of the observations (`0.0` when there are none).
+    pub fn mean(&self) -> f64 {
+        self.mean
+    }
+
+    /// The sum of squared deviations about the mean, `Σᵢ (xᵢ − x̄)²`.
+    pub fn sum_sq_dev(&self) -> f64 {
+        self.sum_sq_dev
+    }
+
+    /// Whether there are no observations.
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    /// The statistics as [`standardized_stats`] reports them for the same
+    /// data: `(n, (x̄ − origin)/scale, Σᵢ ((xᵢ − x̄)/scale)²)`. The two
+    /// divisions are taken one after the other so that `scale²` is never
+    /// formed (it over- or underflows long before the quotient does).
+    fn standardized(&self, origin: f64, scale: f64) -> (f64, f64, f64) {
+        (
+            self.n as f64,
+            (self.mean - origin) / scale,
+            self.sum_sq_dev / scale / scale,
+        )
+    }
+}
+
+/// Sufficient statistics of Poisson counts for the Gamma–Poisson model: the
+/// total count `S = Σᵢ xᵢ`, the total exposure `T = Σᵢ tᵢ`, and the log base
+/// measure `Σᵢ (xᵢ·ln tᵢ − ln xᵢ!)`.
+///
+/// Observation `i` is a count `xᵢ ~ Poisson(λ·tᵢ)` over an exposure `tᵢ ≥ 0`
+/// (a duration, an area, a number of units at risk); plain counts have
+/// `tᵢ = 1`, so their exposure is the number of observations. The posterior
+/// of the rate `λ` needs `S` and `T` only. The marginal likelihood also has
+/// the factor `Πᵢ tᵢ^xᵢ / xᵢ!`, which does not involve the prior: its
+/// logarithm is the third statistic, so that
+/// [`gamma_poisson_log_marginal_from_stats`] is the full log-density of the
+/// counts. Where only differences between priors or between groupings of the
+/// same observations matter, that term cancels and may be given as `0.0`.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // Three plain counts: exposure 3, total 7.
+/// let plain = PoissonStats::from_counts(&[3, 0, 4]).unwrap();
+/// assert_eq!((plain.total(), plain.exposure()), (7, 3.0));
+///
+/// // Claims over policies observed for different numbers of years.
+/// let claims = PoissonStats::from_counts_with_exposure(&[2, 0, 5], &[1.0, 0.5, 3.5]).unwrap();
+/// assert_eq!((claims.total(), claims.exposure()), (7, 5.0));
+/// let (shape, rate) = gamma_poisson_posterior_from_stats(2.0, 1.0, claims).unwrap();
+/// assert_eq!((shape, rate), (9.0, 6.0));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PoissonStats {
+    total: u64,
+    exposure: f64,
+    ln_base_measure: f64,
+}
+
+impl PoissonStats {
+    /// Statistics from a total count, a total exposure and the log base
+    /// measure `Σᵢ (xᵢ·ln tᵢ − ln xᵢ!)`.
+    ///
+    /// Pass `0.0` for `ln_base_measure` when it is not tracked: the posterior
+    /// does not use it, and the marginal is then the log-density up to a term
+    /// that is the same for every prior.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` (`InvalidRange`) if `exposure` is
+    /// negative or not finite, or `ln_base_measure` is `NaN` or `+∞`. (`-∞`
+    /// is allowed: it marks counts that are impossible, such as a positive
+    /// count over zero exposure.)
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = PoissonStats::new(7, 3.0, 0.0).unwrap();
+    /// assert_eq!(stats.ln_base_measure(), 0.0);
+    /// assert!(PoissonStats::new(7, -1.0, 0.0).is_err());
+    /// ```
+    pub fn new(total: u64, exposure: f64, ln_base_measure: f64) -> FugueResult<Self> {
+        check_exposure("PoissonStats", exposure)?;
+        if ln_base_measure.is_nan() || ln_base_measure == f64::INFINITY {
+            return Err(FugueError::invalid_parameters(
+                "PoissonStats",
+                "Log base measure must be finite or -inf",
+                ErrorCode::InvalidRange,
+            )
+            .with_context("ln_base_measure", ln_base_measure.to_string()));
+        }
+        Ok(Self {
+            total,
+            exposure,
+            ln_base_measure,
+        })
+    }
+
+    /// Statistics of plain Poisson counts, each over unit exposure: total
+    /// `Σᵢ xᵢ`, exposure `n`, log base measure `−Σᵢ ln xᵢ!`.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` (`InvalidCount`) if the total count
+    /// overflows `u64`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = PoissonStats::from_counts(&[2, 3]).unwrap();
+    /// assert_eq!((stats.total(), stats.exposure()), (5, 2.0));
+    /// assert!((stats.ln_base_measure() + (2.0f64 * 6.0).ln()).abs() < 1e-12); // −ln(2!·3!)
+    /// ```
+    pub fn from_counts(counts: &[u64]) -> FugueResult<Self> {
+        Self::of_counts("PoissonStats", counts)
+    }
+
+    /// [`from_counts`](Self::from_counts), with errors attributed to `who`.
+    fn of_counts(who: &str, counts: &[u64]) -> FugueResult<Self> {
+        let total = total_count(who, counts)?;
+        let ln_base_measure = counts
+            .iter()
+            .fold(0.0, |acc, &x| acc - libm::lgamma(x as f64 + 1.0));
+        Ok(Self {
+            total,
+            exposure: counts.len() as f64,
+            ln_base_measure,
+        })
+    }
+
+    /// Statistics of Poisson counts observed over the given exposures:
+    /// `counts[i] ~ Poisson(λ·exposures[i])`.
+    ///
+    /// A zero count over zero exposure carries no information and is skipped;
+    /// a positive count over zero exposure is impossible and makes the log
+    /// base measure, and so the marginal likelihood, `-∞`.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters`: `InvalidCount` if the two slices
+    /// differ in length or the total count overflows `u64`, `InvalidRange` if
+    /// an exposure is negative or not finite, or their sum is not finite.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let stats = PoissonStats::from_counts_with_exposure(&[4, 1], &[2.0, 0.5]).unwrap();
+    /// assert_eq!((stats.total(), stats.exposure()), (5, 2.5));
+    /// // 4·ln 2 − ln 4! + 1·ln 0.5 − ln 1!
+    /// let base = 4.0 * 2f64.ln() - 24f64.ln() + 0.5f64.ln();
+    /// assert!((stats.ln_base_measure() - base).abs() < 1e-12);
+    /// ```
+    pub fn from_counts_with_exposure(counts: &[u64], exposures: &[f64]) -> FugueResult<Self> {
+        check_same_len("PoissonStats", "exposures", counts.len(), exposures.len())?;
+        let total = total_count("PoissonStats", counts)?;
+        let (mut exposure, mut ln_base_measure) = (0.0, 0.0);
+        for (i, (&x, &t)) in counts.iter().zip(exposures).enumerate() {
+            check_exposure("PoissonStats", t)
+                .map_err(|e| e.with_context("index", i.to_string()))?;
+            exposure += t;
+            if x > 0 {
+                let x = x as f64;
+                ln_base_measure += x * t.ln() - libm::lgamma(x + 1.0);
+            }
+        }
+        Self::new(total, exposure, nan_to_neg_inf(ln_base_measure))
+    }
+
+    /// The total count `Σᵢ xᵢ`.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// The total exposure `Σᵢ tᵢ` (the number of observations, for plain
+    /// counts).
+    pub fn exposure(&self) -> f64 {
+        self.exposure
+    }
+
+    /// The log base measure `Σᵢ (xᵢ·ln tᵢ − ln xᵢ!)`.
+    pub fn ln_base_measure(&self) -> f64 {
+        self.ln_base_measure
+    }
+}
+
+fn check_exposure(who: &str, exposure: f64) -> FugueResult<()> {
+    if exposure >= 0.0 && exposure.is_finite() {
+        return Ok(());
+    }
+    Err(FugueError::invalid_parameters(
+        who,
+        "Exposure must be non-negative and finite",
+        ErrorCode::InvalidRange,
+    )
+    .with_context("exposure", exposure.to_string())
+    .with_context("expected", ">= 0.0 and finite"))
+}
+
 fn validate_normal_normal(who: &str, mu0: f64, sigma0: f64, sigma: f64) -> FugueResult<()> {
     check_finite_location(who, "mu0", mu0)?;
     check_positive_scale(who, "sigma0", sigma0, ErrorCode::InvalidVariance)?;
@@ -934,11 +1343,60 @@ pub fn normal_normal_log_marginal(
     data: &[f64],
 ) -> FugueResult<f64> {
     validate_normal_normal("NormalNormal", mu0, sigma0, sigma)?;
-    let Some((n, mean, ss)) = standardized_stats(data, mu0, sigma) else {
+    let Some(stats) = standardized_stats(data, mu0, sigma) else {
         return Ok(f64::NEG_INFINITY);
     };
+    Ok(normal_normal_kernel(sigma0, sigma, stats))
+}
+
+/// [`normal_normal_log_marginal`] from the sufficient statistics of the data
+/// rather than the observations: the same model and the same density, for a
+/// caller that keeps a [`NormalStats`] per group.
+///
+/// The two forms evaluate one formula. They differ only in how the statistics
+/// were obtained: the slice form centres every observation on `mu0` before
+/// averaging, which a [`NormalStats`] (it has no prior to centre on) cannot,
+/// so with a mean far from zero the statistics form carries the rounding of
+/// the stored mean, about `10⁻¹⁶·|x̄|/sigma` in the standardized mean.
+///
+/// # Errors
+///
+/// As for [`normal_normal_log_marginal`]. A [`NormalStats`] always describes
+/// finite data, so the result is never `-∞` on account of the data.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // A collapsed two-group comparison from running statistics: is the data
+/// // one group with one mean, or two groups with a mean each?
+/// let left = NormalStats::from_data(&[0.1, -0.4, 0.3]).unwrap();
+/// let right = NormalStats::from_data(&[2.2, 1.9]).unwrap();
+/// let score = |s| normal_normal_log_marginal_from_stats(0.0, 5.0, 0.5, s).unwrap();
+/// let split = score(left) + score(right);
+/// let pooled = score(left.merge(&right));
+/// assert!(split > pooled);
+/// ```
+pub fn normal_normal_log_marginal_from_stats(
+    mu0: f64,
+    sigma0: f64,
+    sigma: f64,
+    stats: NormalStats,
+) -> FugueResult<f64> {
+    validate_normal_normal("NormalNormal", mu0, sigma0, sigma)?;
+    Ok(normal_normal_kernel(
+        sigma0,
+        sigma,
+        stats.standardized(mu0, sigma),
+    ))
+}
+
+/// The Normal–Normal log marginal from standardized statistics
+/// `(n, (x̄ − μ₀)/σ, Σᵢ ((xᵢ − x̄)/σ)²)`, for validated scales.
+fn normal_normal_kernel(sigma0: f64, sigma: f64, stats: (f64, f64, f64)) -> f64 {
+    let (n, mean, ss) = stats;
     if n == 0.0 {
-        return Ok(0.0);
+        return 0.0;
     }
     // In units of σ: the data mean sits `mean` σ's from μ₀, and the prior
     // inflates the variance of the sum by n·σ₀²/σ². That ratio is kept on the
@@ -951,7 +1409,7 @@ pub fn normal_normal_log_marginal(
         - 0.5 * ln_1p_inflation
         - 0.5 * ss
         - 0.5 * n * shrunk * shrunk;
-    Ok(crate::core::numerical::nan_to_neg_inf(lp))
+    nan_to_neg_inf(lp)
 }
 
 /// Posterior of the mean in the Normal–Normal model of
@@ -993,18 +1451,54 @@ pub fn normal_normal_posterior(
 ) -> FugueResult<(f64, f64)> {
     validate_normal_normal("NormalNormal", mu0, sigma0, sigma)?;
     let (n, mean, _) = finite_stats("NormalNormal", data, mu0, sigma)?;
+    Ok(normal_normal_update(mu0, sigma0, sigma, n, mean))
+}
+
+/// [`normal_normal_posterior`] from the sufficient statistics of the data: the
+/// posterior of the mean as `(mu_n, sigma_n)`. Only the count and the mean
+/// are used.
+///
+/// # Errors
+///
+/// As for [`normal_normal_log_marginal`].
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // Four observations with mean 1.0 against a Normal(0, 1) prior, sigma = 1:
+/// // precision 1 + 4, mean 4·1.0 / 5.
+/// let stats = NormalStats::new(4, 1.0, 2.5).unwrap();
+/// let (mu_n, sigma_n) = normal_normal_posterior_from_stats(0.0, 1.0, 1.0, stats).unwrap();
+/// assert!((mu_n - 0.8).abs() < 1e-12);
+/// assert!((sigma_n - 0.2f64.sqrt()).abs() < 1e-12);
+/// ```
+pub fn normal_normal_posterior_from_stats(
+    mu0: f64,
+    sigma0: f64,
+    sigma: f64,
+    stats: NormalStats,
+) -> FugueResult<(f64, f64)> {
+    validate_normal_normal("NormalNormal", mu0, sigma0, sigma)?;
+    let (n, mean, _) = stats.standardized(mu0, sigma);
+    Ok(normal_normal_update(mu0, sigma0, sigma, n, mean))
+}
+
+/// The Normal–Normal posterior `(μₙ, σₙ)` from the count and the
+/// standardized mean `(x̄ − μ₀)/σ`, for validated parameters.
+fn normal_normal_update(mu0: f64, sigma0: f64, sigma: f64, n: f64, mean: f64) -> (f64, f64) {
     if n == 0.0 {
-        return Ok((mu0, sigma0));
+        return (mu0, sigma0);
     }
     let ln_inflation = ln_variance_inflation(n, sigma0, sigma);
     let ln_1p_inflation = ln_1p_variance_inflation(n, sigma0, sigma);
     // Shrinkage weight on the data mean: n·σ₀² / (σ² + n·σ₀²), as a logistic
     // of the log ratio so that it tends to 1, not NaN, for a diffuse prior.
     let weight = 1.0 / (1.0 + (-ln_inflation).exp());
-    Ok((
+    (
         mu0 + sigma * mean * weight,
         sigma0 * (-0.5 * ln_1p_inflation).exp(),
-    ))
+    )
 }
 
 /// `ln(n·σ₀²/σ²)`, formed from logarithms so the squared scale ratio is never
@@ -1109,9 +1603,55 @@ pub fn normal_inverse_gamma_log_marginal(
     let Some(stats) = standardized_stats(data, mu0, 1.0) else {
         return Ok(f64::NEG_INFINITY);
     };
+    Ok(nig_kernel(mu0, kappa0, alpha0, beta0, stats))
+}
+
+/// [`normal_inverse_gamma_log_marginal`] from the sufficient statistics of
+/// the data rather than the observations: the same model and the same
+/// density, for a caller that keeps a [`NormalStats`] per group.
+///
+/// As for [`normal_normal_log_marginal_from_stats`], the two forms evaluate
+/// one formula, and the statistics form carries the rounding of the stored
+/// mean (about `10⁻¹⁶·|x̄|` in `x̄ − mu0`).
+///
+/// # Errors
+///
+/// As for [`normal_inverse_gamma_log_marginal`].
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// let data = [1.2, 0.7, 2.1, 1.6];
+/// let stats = NormalStats::from_data(&data).unwrap();
+/// let from_stats =
+///     normal_inverse_gamma_log_marginal_from_stats(0.0, 1.0, 2.0, 2.0, stats).unwrap();
+/// let from_data = normal_inverse_gamma_log_marginal(0.0, 1.0, 2.0, 2.0, &data).unwrap();
+/// assert!((from_stats - from_data).abs() < 1e-12);
+/// ```
+pub fn normal_inverse_gamma_log_marginal_from_stats(
+    mu0: f64,
+    kappa0: f64,
+    alpha0: f64,
+    beta0: f64,
+    stats: NormalStats,
+) -> FugueResult<f64> {
+    validate_nig("NormalInverseGamma", mu0, kappa0, alpha0, beta0)?;
+    Ok(nig_kernel(
+        mu0,
+        kappa0,
+        alpha0,
+        beta0,
+        stats.standardized(mu0, 1.0),
+    ))
+}
+
+/// The Normal-Inverse-Gamma log marginal from statistics in raw units about
+/// `μ₀`, `(n, x̄ − μ₀, Σᵢ (xᵢ − x̄)²)`, for validated hyperparameters.
+fn nig_kernel(mu0: f64, kappa0: f64, alpha0: f64, beta0: f64, stats: (f64, f64, f64)) -> f64 {
     let n = stats.0;
     if n == 0.0 {
-        return Ok(0.0);
+        return 0.0;
     }
     let (_, _, _, beta_n) = nig_update(mu0, kappa0, alpha0, beta0, stats);
     // α₀·ln β₀ − αₙ·ln βₙ = −α₀·ln(βₙ/β₀) − (n/2)·ln βₙ, and βₙ/β₀ = 1 + growth.
@@ -1121,7 +1661,7 @@ pub fn normal_inverse_gamma_log_marginal(
         - 0.5 * n * beta_n.ln()
         - 0.5 * (n / kappa0).ln_1p()
         - 0.5 * n * LN_2PI;
-    Ok(crate::core::numerical::nan_to_neg_inf(lp))
+    nan_to_neg_inf(lp)
 }
 
 /// Posterior hyperparameters of the Normal-Inverse-Gamma model of
@@ -1163,7 +1703,43 @@ pub fn normal_inverse_gamma_posterior(
     Ok(nig_update(mu0, kappa0, alpha0, beta0, stats))
 }
 
-fn validate_gamma_poisson(who: &str, shape: f64, rate: f64) -> FugueResult<()> {
+/// [`normal_inverse_gamma_posterior`] from the sufficient statistics of the
+/// data: the posterior hyperparameters `(mu_n, kappa_n, alpha_n, beta_n)`.
+///
+/// # Errors
+///
+/// As for [`normal_inverse_gamma_log_marginal`].
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // The observations 1 and 3: n = 2, mean 2, squared deviations 2.
+/// let stats = NormalStats::new(2, 2.0, 2.0).unwrap();
+/// let (mu, kappa, alpha, beta) =
+///     normal_inverse_gamma_posterior_from_stats(0.0, 1.0, 2.0, 2.0, stats).unwrap();
+/// assert_eq!((kappa, alpha), (3.0, 3.0));
+/// assert!((mu - 4.0 / 3.0).abs() < 1e-12);
+/// assert!((beta - (2.0 + 1.0 + 4.0 / 3.0)).abs() < 1e-12);
+/// ```
+pub fn normal_inverse_gamma_posterior_from_stats(
+    mu0: f64,
+    kappa0: f64,
+    alpha0: f64,
+    beta0: f64,
+    stats: NormalStats,
+) -> FugueResult<(f64, f64, f64, f64)> {
+    validate_nig("NormalInverseGamma", mu0, kappa0, alpha0, beta0)?;
+    Ok(nig_update(
+        mu0,
+        kappa0,
+        alpha0,
+        beta0,
+        stats.standardized(mu0, 1.0),
+    ))
+}
+
+fn validate_gamma_rate_prior(who: &str, shape: f64, rate: f64) -> FugueResult<()> {
     check_positive_scale(who, "shape", shape, ErrorCode::InvalidShape)?;
     check_positive_scale(who, "rate", rate, ErrorCode::InvalidRate)
 }
@@ -1197,17 +1773,75 @@ fn validate_gamma_poisson(who: &str, shape: f64, rate: f64) -> FugueResult<()> {
 /// assert!((lp - (1.0f64 / 16.0).ln()).abs() < 1e-12);
 /// ```
 pub fn gamma_poisson_log_marginal(shape: f64, rate: f64, counts: &[u64]) -> FugueResult<f64> {
-    validate_gamma_poisson("GammaPoisson", shape, rate)?;
-    let total = total_count("GammaPoisson", counts)? as f64;
-    let n = counts.len() as f64;
-    if counts.is_empty() {
-        return Ok(0.0);
+    validate_gamma_rate_prior("GammaPoisson", shape, rate)?;
+    let stats = PoissonStats::of_counts("GammaPoisson", counts)?;
+    Ok(gamma_poisson_kernel(shape, rate, stats))
+}
+
+/// [`gamma_poisson_log_marginal`] from the sufficient statistics of the
+/// counts, which also covers counts observed over unequal **exposures**:
+///
+/// ```text
+/// λ ~ Gamma(a, b),   xᵢ | λ ~ Poisson(λ·tᵢ),   S = Σᵢ xᵢ,   T = Σᵢ tᵢ
+///
+/// ln p(x) = lnΓ(a + S) − lnΓ(a) + a·ln(b / (b + T)) − S·ln(b + T)
+///           + Σᵢ (xᵢ·ln tᵢ − ln xᵢ!)
+/// ```
+///
+/// The last sum is [`PoissonStats::ln_base_measure`]; it is the same for
+/// every prior. With unit exposures (`T = n`) this is
+/// [`gamma_poisson_log_marginal`], which calls it. The marginal of one count
+/// over exposure `t` is negative binomial with size `a` and success
+/// probability `b/(b + t)`. A positive total over zero exposure is impossible
+/// and gives `-∞`.
+///
+/// # Errors
+///
+/// `FugueError::InvalidParameters`: `InvalidShape` if `shape` is not positive
+/// and finite, `InvalidRate` if `rate` is not.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // Plain counts: the statistics form is the slice form.
+/// let counts = [3u64, 0, 4];
+/// let stats = PoissonStats::from_counts(&counts).unwrap();
+/// let from_stats = gamma_poisson_log_marginal_from_stats(2.0, 0.5, stats).unwrap();
+/// assert_eq!(from_stats, gamma_poisson_log_marginal(2.0, 0.5, &counts).unwrap());
+///
+/// // One count over an exposure of 4 under Gamma(1, 1): negative binomial
+/// // with size 1 and probability 1/5, P(x) = (1/5)·(4/5)^x.
+/// let stats = PoissonStats::from_counts_with_exposure(&[2], &[4.0]).unwrap();
+/// let lp = gamma_poisson_log_marginal_from_stats(1.0, 1.0, stats).unwrap();
+/// assert!((lp - (0.2f64 * 0.8 * 0.8).ln()).abs() < 1e-12);
+/// ```
+pub fn gamma_poisson_log_marginal_from_stats(
+    shape: f64,
+    rate: f64,
+    stats: PoissonStats,
+) -> FugueResult<f64> {
+    validate_gamma_rate_prior("GammaPoisson", shape, rate)?;
+    Ok(gamma_poisson_kernel(shape, rate, stats))
+}
+
+/// The Gamma–Poisson log marginal from statistics, for validated parameters.
+fn gamma_poisson_kernel(shape: f64, rate: f64, stats: PoissonStats) -> f64 {
+    let (total, exposure) = (stats.total as f64, stats.exposure);
+    if exposure == 0.0 {
+        // No exposure: nothing can have been counted.
+        return if stats.total == 0 {
+            stats.ln_base_measure
+        } else {
+            f64::NEG_INFINITY
+        };
     }
-    let ln_factorials: f64 = counts.iter().map(|&x| libm::lgamma(x as f64 + 1.0)).sum();
-    Ok(ln_gamma_ratio(shape, total, 0.0)
-        - shape * (n / rate).ln_1p()
-        - total * (rate + n).ln()
-        - ln_factorials)
+    nan_to_neg_inf(
+        ln_gamma_ratio(shape, total, 0.0)
+            - shape * (exposure / rate).ln_1p()
+            - total * (rate + exposure).ln()
+            + stats.ln_base_measure,
+    )
 }
 
 /// Posterior of the rate in the Gamma–Poisson model of
@@ -1228,9 +1862,214 @@ pub fn gamma_poisson_log_marginal(shape: f64, rate: f64, counts: &[u64]) -> Fugu
 /// # let _ = posterior;
 /// ```
 pub fn gamma_poisson_posterior(shape: f64, rate: f64, counts: &[u64]) -> FugueResult<(f64, f64)> {
-    validate_gamma_poisson("GammaPoisson", shape, rate)?;
-    let total = total_count("GammaPoisson", counts)? as f64;
-    Ok((shape + total, rate + counts.len() as f64))
+    validate_gamma_rate_prior("GammaPoisson", shape, rate)?;
+    let stats = PoissonStats::of_counts("GammaPoisson", counts)?;
+    Ok(gamma_poisson_update(shape, rate, stats))
+}
+
+/// [`gamma_poisson_posterior`] from the sufficient statistics of the counts,
+/// as `(shape, rate)`: `Gamma(a + S, b + T)` for total count `S` over total
+/// exposure `T`. The log base measure is not used.
+///
+/// # Errors
+///
+/// As for [`gamma_poisson_log_marginal_from_stats`].
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // 12 events in 8.5 hours of observation, Gamma(2, 1) prior on the hourly rate.
+/// let stats = PoissonStats::new(12, 8.5, 0.0).unwrap();
+/// let (shape, rate) = gamma_poisson_posterior_from_stats(2.0, 1.0, stats).unwrap();
+/// assert_eq!((shape, rate), (14.0, 9.5));
+/// ```
+pub fn gamma_poisson_posterior_from_stats(
+    shape: f64,
+    rate: f64,
+    stats: PoissonStats,
+) -> FugueResult<(f64, f64)> {
+    validate_gamma_rate_prior("GammaPoisson", shape, rate)?;
+    Ok(gamma_poisson_update(shape, rate, stats))
+}
+
+fn gamma_poisson_update(shape: f64, rate: f64, stats: PoissonStats) -> (f64, f64) {
+    (shape + stats.total as f64, rate + stats.exposure)
+}
+
+/// The statistics of Exponential data: `(n, Σᵢ xᵢ)`, or `None` if a value is
+/// outside the support (negative or not finite).
+fn exponential_stats(data: &[f64]) -> Option<(u64, f64)> {
+    if data.iter().any(|x| !(x.is_finite() && *x >= 0.0)) {
+        return None;
+    }
+    Some((data.len() as u64, data.iter().sum()))
+}
+
+/// Whether `(n, sum)` can be the count and total of non-negative finite
+/// values: a finite `sum ≥ 0`, and `sum = 0` when `n = 0`.
+fn exponential_stats_are_possible(n: u64, sum: f64) -> bool {
+    sum.is_finite() && sum >= 0.0 && (n > 0 || sum == 0.0)
+}
+
+fn impossible_exponential_stats(who: &str, n: u64, sum: f64) -> FugueError {
+    FugueError::invalid_parameters(
+        who,
+        "Sum must be non-negative and finite, and zero for no observations",
+        ErrorCode::InvalidRange,
+    )
+    .with_context("n", n.to_string())
+    .with_context("sum", sum.to_string())
+}
+
+/// Log marginal likelihood of Exponential data whose rate has a
+/// `Gamma(shape, rate)` prior (the Gamma–Exponential model, rate integrated
+/// out):
+///
+/// ```text
+/// λ ~ Gamma(a, b),   xᵢ | λ ~ Exponential(λ)   (i = 1..n),   S = Σᵢ xᵢ
+///
+/// ln p(x) = lnΓ(a + n) − lnΓ(a) + a·ln(b / (b + S)) − n·ln(b + S)
+/// ```
+///
+/// `shape` and `rate` are the parameters of [`Gamma::new`](crate::Gamma::new),
+/// and the data are waiting times as scored by
+/// [`Exponential`](crate::Exponential), whose parameter is the rate `λ`. The
+/// marginal of one observation is the Lomax (Pareto type II) density
+/// `a·bᵃ / (b + x)^(a + 1)`. Empty data gives `0.0`.
+///
+/// # Errors
+///
+/// `FugueError::InvalidParameters`: `InvalidShape` if `shape` is not positive
+/// and finite, `InvalidRate` if `rate` is not. A datum that is negative or
+/// not finite is outside the support and gives `-∞`, not an error.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // One waiting time under Gamma(2, 3): the Lomax density 2·3² / (3 + x)³.
+/// let lp = gamma_exponential_log_marginal(2.0, 3.0, &[1.0]).unwrap();
+/// assert!((lp - (18.0f64 / 64.0).ln()).abs() < 1e-12);
+///
+/// // As a collapsed site in a model: the rate never becomes a sample site.
+/// let model = factor(gamma_exponential_log_marginal(1.0, 1.0, &[0.4, 2.5, 0.9]).unwrap());
+/// # let _ = model;
+/// ```
+pub fn gamma_exponential_log_marginal(shape: f64, rate: f64, data: &[f64]) -> FugueResult<f64> {
+    validate_gamma_rate_prior("GammaExponential", shape, rate)?;
+    let Some((n, sum)) = exponential_stats(data) else {
+        return Ok(f64::NEG_INFINITY);
+    };
+    Ok(gamma_exponential_kernel(shape, rate, n, sum))
+}
+
+/// [`gamma_exponential_log_marginal`] from the sufficient statistics of the
+/// data: the number of observations `n` and their sum.
+///
+/// # Errors
+///
+/// As for [`gamma_exponential_log_marginal`]. Statistics that no data in the
+/// support can have (a negative or non-finite `sum`, or a non-zero `sum` with
+/// `n = 0`) give `-∞`, as the observations themselves would.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// let data = [0.4, 2.5, 0.9];
+/// let from_stats = gamma_exponential_log_marginal_from_stats(1.0, 1.0, 3, 3.8).unwrap();
+/// let from_data = gamma_exponential_log_marginal(1.0, 1.0, &data).unwrap();
+/// assert!((from_stats - from_data).abs() < 1e-12);
+/// ```
+pub fn gamma_exponential_log_marginal_from_stats(
+    shape: f64,
+    rate: f64,
+    n: u64,
+    sum: f64,
+) -> FugueResult<f64> {
+    validate_gamma_rate_prior("GammaExponential", shape, rate)?;
+    Ok(gamma_exponential_kernel(shape, rate, n, sum))
+}
+
+/// The Gamma–Exponential log marginal from `(n, Σx)`, for validated
+/// parameters.
+fn gamma_exponential_kernel(shape: f64, rate: f64, n: u64, sum: f64) -> f64 {
+    if !exponential_stats_are_possible(n, sum) {
+        return f64::NEG_INFINITY;
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let n = n as f64;
+    nan_to_neg_inf(
+        ln_gamma_ratio(shape, n, 0.0) - shape * (sum / rate).ln_1p() - n * (rate + sum).ln(),
+    )
+}
+
+/// Posterior of the rate in the Gamma–Exponential model of
+/// [`gamma_exponential_log_marginal`], as `(shape, rate)`:
+/// `Gamma(a + n, b + Σᵢ xᵢ)`.
+///
+/// # Errors
+///
+/// As for [`gamma_exponential_log_marginal`], and additionally `InvalidRange`
+/// if a datum is negative or not finite, or the data's sum overflows (there
+/// is no posterior to return).
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// let (shape, rate) = gamma_exponential_posterior(2.0, 0.5, &[1.5, 0.25, 3.0]).unwrap();
+/// assert_eq!((shape, rate), (5.0, 5.25));
+/// let posterior = Gamma::new(shape, rate).unwrap();
+/// # let _ = posterior;
+/// ```
+pub fn gamma_exponential_posterior(shape: f64, rate: f64, data: &[f64]) -> FugueResult<(f64, f64)> {
+    validate_gamma_rate_prior("GammaExponential", shape, rate)?;
+    let Some((n, sum)) = exponential_stats(data) else {
+        return Err(FugueError::invalid_parameters(
+            "GammaExponential",
+            "Data must be non-negative and finite",
+            ErrorCode::InvalidRange,
+        )
+        .with_context("expected", "every observation >= 0.0 and finite"));
+    };
+    gamma_exponential_update(shape, rate, n, sum)
+}
+
+/// [`gamma_exponential_posterior`] from the sufficient statistics of the
+/// data, as `(shape, rate)`: `Gamma(a + n, b + sum)`.
+///
+/// # Errors
+///
+/// As for [`gamma_exponential_posterior`]: `InvalidRange` for statistics that
+/// no data in the support can have.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// // 40 failures in 1250 hours of running time, Gamma(1, 100) prior.
+/// let (shape, rate) = gamma_exponential_posterior_from_stats(1.0, 100.0, 40, 1250.0).unwrap();
+/// assert_eq!((shape, rate), (41.0, 1350.0));
+/// ```
+pub fn gamma_exponential_posterior_from_stats(
+    shape: f64,
+    rate: f64,
+    n: u64,
+    sum: f64,
+) -> FugueResult<(f64, f64)> {
+    validate_gamma_rate_prior("GammaExponential", shape, rate)?;
+    gamma_exponential_update(shape, rate, n, sum)
+}
+
+fn gamma_exponential_update(shape: f64, rate: f64, n: u64, sum: f64) -> FugueResult<(f64, f64)> {
+    if !exponential_stats_are_possible(n, sum) {
+        return Err(impossible_exponential_stats("GammaExponential", n, sum));
+    }
+    Ok((shape + n as f64, rate + sum))
 }
 
 /// `ln 2π`.
@@ -3583,5 +4422,815 @@ mod tests {
             let lp = gamma_poisson_log_marginal(sigma, sigma, &[0, 1, 1 << 40]).unwrap();
             assert!(!lp.is_nan(), "gamma-poisson {sigma}");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Sufficient statistics
+    // -------------------------------------------------------------------------
+
+    /// The statistics of `data` kept the way a caller would keep them while
+    /// the observations stream past, with no help from `NormalStats`: the raw
+    /// sums `(n, Σx, Σx²)`, and a Welford running mean and squared deviations.
+    fn running_statistics(data: &[f64]) -> ((u64, f64, f64), (u64, f64, f64)) {
+        let (mut n, mut sum, mut sum_sq) = (0u64, 0.0, 0.0);
+        let (mut mean, mut m2) = (0.0, 0.0);
+        for &x in data {
+            n += 1;
+            sum += x;
+            sum_sq += x * x;
+            let before = x - mean;
+            mean += before / n as f64;
+            m2 += before * (x - mean);
+        }
+        ((n, sum, sum_sq), (n, mean, m2))
+    }
+
+    #[test]
+    fn normal_statistics_forms_agree_with_the_slice_forms_on_random_data() {
+        let mut checked = 0;
+        for (case, &(mu0, sigma0, sigma, n)) in NORMAL_NORMAL_CASES.iter().enumerate() {
+            for rep in 0..20u64 {
+                let data = pseudo_data(
+                    7_000 + 100 * case as u64 + rep,
+                    n + rep as usize,
+                    mu0 + sigma0,
+                    sigma,
+                );
+                let ((count, sum, sum_sq), (_, mean, m2)) = running_statistics(&data);
+                let built = [
+                    NormalStats::from_sums(count, sum, sum_sq).unwrap(),
+                    NormalStats::new(count, mean, m2).unwrap(),
+                    NormalStats::from_data(&data).unwrap(),
+                ];
+                let (kappa0, alpha0, beta0) = (1.0 / (sigma0 * sigma0), 2.5, sigma * sigma);
+                let nn = normal_normal_log_marginal(mu0, sigma0, sigma, &data).unwrap();
+                let nn_post = normal_normal_posterior(mu0, sigma0, sigma, &data).unwrap();
+                let nig =
+                    normal_inverse_gamma_log_marginal(mu0, kappa0, alpha0, beta0, &data).unwrap();
+                let nig_post =
+                    normal_inverse_gamma_posterior(mu0, kappa0, alpha0, beta0, &data).unwrap();
+                for stats in built {
+                    // Raw sums cancel in Σx² − (Σx)²/n; with data of order 10
+                    // and spreads down to 0.1 that leaves ten digits and more.
+                    let tol = 1e-10;
+                    close_rel(
+                        normal_normal_log_marginal_from_stats(mu0, sigma0, sigma, stats).unwrap(),
+                        nn,
+                        tol,
+                    );
+                    let post =
+                        normal_normal_posterior_from_stats(mu0, sigma0, sigma, stats).unwrap();
+                    close_rel(post.0, nn_post.0, tol);
+                    close_rel(post.1, nn_post.1, tol);
+                    close_rel(
+                        normal_inverse_gamma_log_marginal_from_stats(
+                            mu0, kappa0, alpha0, beta0, stats,
+                        )
+                        .unwrap(),
+                        nig,
+                        tol,
+                    );
+                    let post = normal_inverse_gamma_posterior_from_stats(
+                        mu0, kappa0, alpha0, beta0, stats,
+                    )
+                    .unwrap();
+                    close_rel(post.0, nig_post.0, tol);
+                    assert_eq!(post.1, nig_post.1);
+                    assert_eq!(post.2, nig_post.2);
+                    close_rel(post.3, nig_post.3, tol);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, NORMAL_NORMAL_CASES.len() * 20 * 3);
+    }
+
+    #[test]
+    fn normal_statistics_give_the_closed_forms() {
+        // One observation: the prior predictive Normal(μ₀, √(σ₀² + σ²)).
+        let one = NormalStats::new(1, 2.5, 0.0).unwrap();
+        close(
+            normal_normal_log_marginal_from_stats(1.0, 3.0, 4.0, one).unwrap(),
+            Normal::new(1.0, 5.0).unwrap().log_prob(&2.5),
+            1e-13,
+        );
+        // ... and, with the variance unknown too, a Student-t.
+        use crate::core::distribution::StudentT;
+        let (mu0, kappa0, alpha0, beta0): (f64, f64, f64, f64) = (0.5, 2.0, 3.0, 4.0);
+        let scale = (beta0 * (kappa0 + 1.0) / (alpha0 * kappa0)).sqrt();
+        close(
+            normal_inverse_gamma_log_marginal_from_stats(
+                mu0,
+                kappa0,
+                alpha0,
+                beta0,
+                NormalStats::new(1, 1.7, 0.0).unwrap(),
+            )
+            .unwrap(),
+            StudentT::new(2.0 * alpha0, mu0, scale)
+                .unwrap()
+                .log_prob(&1.7),
+            1e-13,
+        );
+        // Two observations 1 and 3 under μ ~ N(0, 1), σ = 1: bivariate normal
+        // with covariance [[2, 1], [1, 2]], so
+        // ln p = −ln 2π − ½·ln 3 − ½·(2·1 + 2·9 − 2·3)/3.
+        let two = NormalStats::new(2, 2.0, 2.0).unwrap();
+        close(
+            normal_normal_log_marginal_from_stats(0.0, 1.0, 1.0, two).unwrap(),
+            -(2.0 * std::f64::consts::PI).ln() - 0.5 * 3f64.ln() - 14.0 / 6.0,
+            1e-13,
+        );
+        // Its posterior: precision 1 + 2, mean 2·2/3.
+        let (mu_n, sigma_n) = normal_normal_posterior_from_stats(0.0, 1.0, 1.0, two).unwrap();
+        close(mu_n, 4.0 / 3.0, 1e-14);
+        close(sigma_n, (1.0f64 / 3.0).sqrt(), 1e-14);
+        // The same two observations in the Normal-Inverse-Gamma model with
+        // (μ₀, κ₀, α₀, β₀) = (0, 1, 2, 2): βₙ = 2 + 1 + 4/3 and
+        // ln p = lnΓ(3) − lnΓ(2) + 2·ln 2 − 3·ln βₙ − ½·ln 3 − ln 2π.
+        let beta_n: f64 = 2.0 + 1.0 + 4.0 / 3.0;
+        close(
+            normal_inverse_gamma_log_marginal_from_stats(0.0, 1.0, 2.0, 2.0, two).unwrap(),
+            2f64.ln() + 2.0 * 2f64.ln()
+                - 3.0 * beta_n.ln()
+                - 0.5 * 3f64.ln()
+                - (2.0 * std::f64::consts::PI).ln(),
+            1e-13,
+        );
+        assert_eq!(
+            normal_inverse_gamma_posterior_from_stats(0.0, 1.0, 2.0, 2.0, two).unwrap(),
+            (4.0 / 3.0, 3.0, 3.0, beta_n)
+        );
+        // No observations: marginal 0, posterior is the prior.
+        let none = NormalStats::default();
+        assert!(none.is_empty());
+        assert_eq!(
+            normal_normal_log_marginal_from_stats(1.0, 2.0, 3.0, none).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            normal_normal_posterior_from_stats(1.0, 2.0, 3.0, none).unwrap(),
+            (1.0, 2.0)
+        );
+        assert_eq!(
+            normal_inverse_gamma_log_marginal_from_stats(0.0, 1.0, 2.0, 3.0, none).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            normal_inverse_gamma_posterior_from_stats(0.0, 1.0, 2.0, 3.0, none).unwrap(),
+            (0.0, 1.0, 2.0, 3.0)
+        );
+    }
+
+    #[test]
+    fn normal_statistics_constructors_agree_and_merge_pools() {
+        let exact = NormalStats::from_data(&[2.0, 4.0, 4.0, 6.0]).unwrap();
+        assert_eq!((exact.n(), exact.mean(), exact.sum_sq_dev()), (4, 4.0, 8.0));
+        assert_eq!(NormalStats::from_sums(4, 16.0, 72.0).unwrap(), exact);
+        assert_eq!(NormalStats::new(4, 4.0, 8.0).unwrap(), exact);
+        assert_eq!(NormalStats::from_data(&[]).unwrap(), NormalStats::default());
+        assert_eq!(
+            NormalStats::from_sums(0, 5.0, f64::NAN).unwrap(),
+            NormalStats::default()
+        );
+
+        for seed in 0..40u64 {
+            let data = pseudo_data(8_000 + seed, 3 + (seed as usize % 17), -1.0, 2.0);
+            let all = NormalStats::from_data(&data).unwrap();
+            for split in 0..=data.len() {
+                let (first, second) = data.split_at(split);
+                let merged = NormalStats::from_data(first)
+                    .unwrap()
+                    .merge(&NormalStats::from_data(second).unwrap());
+                assert_eq!(merged.n(), all.n());
+                close(merged.mean(), all.mean(), 1e-13);
+                close_rel(merged.sum_sq_dev(), all.sum_sq_dev(), 1e-12);
+            }
+            // Evidence chains through the posterior of the first group.
+            let (first, second) = data.split_at(data.len() / 2);
+            let (s1, s2) = (
+                NormalStats::from_data(first).unwrap(),
+                NormalStats::from_data(second).unwrap(),
+            );
+            let (mu1, sigma1) = normal_normal_posterior_from_stats(0.5, 2.0, 1.5, s1).unwrap();
+            close_rel(
+                normal_normal_log_marginal_from_stats(0.5, 2.0, 1.5, s1).unwrap()
+                    + normal_normal_log_marginal_from_stats(mu1, sigma1, 1.5, s2).unwrap(),
+                normal_normal_log_marginal_from_stats(0.5, 2.0, 1.5, s1.merge(&s2)).unwrap(),
+                1e-11,
+            );
+        }
+    }
+
+    /// `from_data` keeps the spread under a large common offset, where the
+    /// raw sums have lost it, and extreme scales stay finite.
+    #[test]
+    fn normal_statistics_are_stable_under_offset_and_scale() {
+        let base = pseudo_data(9, 20, 0.0, 1.0);
+        let want = normal_normal_log_marginal(0.0, 2.0, 1.0, &base).unwrap();
+        for &shift in &[1e3, 1e6, 1e9] {
+            let shifted: Vec<f64> = base.iter().map(|x| x + shift).collect();
+            let stats = NormalStats::from_data(&shifted).unwrap();
+            close_rel(
+                normal_normal_log_marginal_from_stats(shift, 2.0, 1.0, stats).unwrap(),
+                want,
+                1e-15 * shift * 100.0,
+            );
+            close_rel(
+                normal_inverse_gamma_log_marginal_from_stats(shift, 1.0, 2.0, 2.0, stats).unwrap(),
+                normal_inverse_gamma_log_marginal(0.0, 1.0, 2.0, 2.0, &base).unwrap(),
+                1e-15 * shift * 100.0,
+            );
+        }
+        // At an offset of 1e9 the raw sums keep nothing of a unit spread:
+        // Σx² is near 2e19 and its last bit is worth about 4000.
+        let shifted: Vec<f64> = base.iter().map(|x| x + 1e9).collect();
+        let ((n, sum, sum_sq), _) = running_statistics(&shifted);
+        let from_sums = NormalStats::from_sums(n, sum, sum_sq).unwrap();
+        let from_data = NormalStats::from_data(&shifted).unwrap();
+        assert!((from_sums.sum_sq_dev() - from_data.sum_sq_dev()).abs() > 1.0);
+        close_rel(
+            from_data.sum_sq_dev(),
+            NormalStats::from_data(&base).unwrap().sum_sq_dev(),
+            1e-6,
+        );
+
+        // sigma0 / sigma = 1e200, as for the slice form.
+        let at_prior_mean = NormalStats::new(1, 0.0, 0.0).unwrap();
+        let lp = normal_normal_log_marginal_from_stats(0.0, 1e100, 1e-100, at_prior_mean).unwrap();
+        close_rel(lp, -0.5 * LN_2PI - (1e100f64).ln(), 1e-12);
+        let (mu_n, sigma_n) =
+            normal_normal_posterior_from_stats(0.0, 1e100, 1e-100, at_prior_mean).unwrap();
+        assert_eq!(mu_n, 0.0);
+        close_rel(sigma_n, 1e-100, 1e-12);
+        // A spread that sigma² would overflow or underflow on its own.
+        for &(ssd, sigma) in &[(1e300, 1e160), (1e-300, 1e-160), (4.0, 2.0)] {
+            let stats = NormalStats::new(3, 0.0, ssd).unwrap();
+            let lp = normal_normal_log_marginal_from_stats(0.0, sigma, sigma, stats).unwrap();
+            assert!(lp.is_finite(), "ssd {ssd}, sigma {sigma}: {lp}");
+        }
+    }
+
+    #[test]
+    fn poisson_statistics_form_agrees_with_the_slice_form_on_random_data() {
+        use crate::core::distribution::Poisson;
+        let mut rng = StdRng::seed_from_u64(515);
+        for &(shape, rate) in &[
+            (1.0, 1.0),
+            (2.5, 0.7),
+            (0.3, 2.0),
+            (10.0, 0.1),
+            (0.05, 0.01),
+        ] {
+            for n in 0..25usize {
+                let source = Poisson::new(shape / rate + 0.5).unwrap();
+                let counts: Vec<u64> = (0..n).map(|_| source.sample(&mut rng)).collect();
+                // Accumulated here, not by `PoissonStats::from_counts`.
+                let (mut total, mut ln_factorials) = (0u64, 0.0);
+                for &x in &counts {
+                    total += x;
+                    ln_factorials += lgamma(x as f64 + 1.0);
+                }
+                let kept = PoissonStats::new(total, n as f64, -ln_factorials).unwrap();
+                let slice = gamma_poisson_log_marginal(shape, rate, &counts).unwrap();
+                close_rel(
+                    gamma_poisson_log_marginal_from_stats(shape, rate, kept).unwrap(),
+                    slice,
+                    1e-13,
+                );
+                assert_eq!(
+                    gamma_poisson_posterior_from_stats(shape, rate, kept).unwrap(),
+                    gamma_poisson_posterior(shape, rate, &counts).unwrap()
+                );
+                // The slice form is the statistics form of `from_counts`, and
+                // unit exposures are no exposures at all.
+                let built = PoissonStats::from_counts(&counts).unwrap();
+                assert_eq!(
+                    gamma_poisson_log_marginal_from_stats(shape, rate, built).unwrap(),
+                    slice
+                );
+                let unit = PoissonStats::from_counts_with_exposure(&counts, &vec![1.0; n]).unwrap();
+                assert_eq!(unit, built);
+            }
+        }
+    }
+
+    #[test]
+    fn gamma_poisson_with_exposure_matches_numerical_integration() {
+        use crate::core::distribution::Poisson;
+        let cases: &[(f64, f64, &[u64], &[f64])] = &[
+            (1.0, 1.0, &[2], &[4.0]),
+            (2.5, 0.7, &[0, 4, 2, 7], &[0.5, 2.0, 1.0, 3.25]),
+            (0.3, 2.0, &[0, 0, 1, 0, 2], &[10.0, 3.0, 8.0, 0.1, 12.0]),
+            (10.0, 0.1, &[95, 104, 88], &[1.0, 1.1, 0.9]),
+            (4.0, 3.0, &[6, 0], &[2.0, 0.0]),
+        ];
+        for &(shape, rate, counts, exposures) in cases {
+            let prior = Gamma::new(shape, rate).unwrap();
+            let want = ln_integral(
+                |u: f64| {
+                    let lambda = u.exp();
+                    prior.log_prob(&lambda)
+                        + u
+                        + counts
+                            .iter()
+                            .zip(exposures)
+                            .filter(|(_, &t)| t > 0.0)
+                            .map(|(x, &t)| Poisson::new(lambda * t).unwrap().log_prob(x))
+                            .sum::<f64>()
+                },
+                -60.0,
+                12.0,
+                40_000,
+            );
+            let stats = PoissonStats::from_counts_with_exposure(counts, exposures).unwrap();
+            close_rel(
+                gamma_poisson_log_marginal_from_stats(shape, rate, stats).unwrap(),
+                want,
+                1e-9,
+            );
+            assert_eq!(
+                gamma_poisson_posterior_from_stats(shape, rate, stats).unwrap(),
+                (
+                    shape + counts.iter().sum::<u64>() as f64,
+                    rate + exposures.iter().sum::<f64>()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_poisson_one_count_over_an_exposure_is_negative_binomial() {
+        for &(shape, rate, t) in &[(1.0, 1.0, 4.0), (2.5, 0.7, 0.25), (0.3, 2.0, 20.0)] {
+            let p: f64 = rate / (rate + t);
+            let mut terms = Vec::new();
+            for x in 0..3_000u64 {
+                let stats = PoissonStats::from_counts_with_exposure(&[x], &[t]).unwrap();
+                let lp = gamma_poisson_log_marginal_from_stats(shape, rate, stats).unwrap();
+                let xf = x as f64;
+                let nb = lgamma(shape + xf) - lgamma(shape) - lgamma(xf + 1.0)
+                    + shape * p.ln()
+                    + xf * (1.0 - p).ln();
+                close_rel(lp, nb, 1e-11);
+                terms.push(lp);
+            }
+            close(log_sum_exp(&terms), 0.0, 1e-9);
+        }
+        // A common exposure c is a change of the rate's unit: λ·c ~ Gamma(a, b/c).
+        let counts = [3u64, 0, 7, 2];
+        for &c in &[0.01, 0.5, 3.0, 250.0] {
+            let stats = PoissonStats::from_counts_with_exposure(&counts, &[c; 4]).unwrap();
+            close_rel(
+                gamma_poisson_log_marginal_from_stats(2.0, 1.5, stats).unwrap(),
+                gamma_poisson_log_marginal(2.0, 1.5 / c, &counts).unwrap(),
+                1e-12,
+            );
+        }
+    }
+
+    #[test]
+    fn poisson_statistics_handle_zero_exposure_and_reject_invalid_inputs() {
+        // Nothing observed: marginal 0, posterior is the prior.
+        let none = PoissonStats::default();
+        assert_eq!(
+            gamma_poisson_log_marginal_from_stats(2.0, 3.0, none).unwrap(),
+            0.0
+        );
+        assert_eq!(
+            gamma_poisson_posterior_from_stats(2.0, 3.0, none).unwrap(),
+            (2.0, 3.0)
+        );
+        assert_eq!(PoissonStats::from_counts(&[]).unwrap(), none);
+        // A zero count over zero exposure says nothing ...
+        let silent = PoissonStats::from_counts_with_exposure(&[0, 3], &[0.0, 2.0]).unwrap();
+        let spoken = PoissonStats::from_counts_with_exposure(&[3], &[2.0]).unwrap();
+        assert_eq!(silent, spoken);
+        // ... and a positive count over zero exposure cannot happen, whether
+        // the base measure says so or was left out.
+        let impossible = PoissonStats::from_counts_with_exposure(&[1, 3], &[0.0, 2.0]).unwrap();
+        assert_eq!(impossible.ln_base_measure(), NEG_INF);
+        assert_eq!(
+            gamma_poisson_log_marginal_from_stats(2.0, 3.0, impossible).unwrap(),
+            NEG_INF
+        );
+        assert_eq!(
+            gamma_poisson_log_marginal_from_stats(
+                2.0,
+                3.0,
+                PoissonStats::new(5, 0.0, 0.0).unwrap()
+            )
+            .unwrap(),
+            NEG_INF
+        );
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                err_code(PoissonStats::new(1, bad, 0.0)),
+                ErrorCode::InvalidRange
+            );
+            assert_eq!(
+                err_code(PoissonStats::from_counts_with_exposure(
+                    &[1, 2],
+                    &[1.0, bad]
+                )),
+                ErrorCode::InvalidRange
+            );
+        }
+        assert_eq!(
+            err_code(PoissonStats::new(1, 1.0, f64::NAN)),
+            ErrorCode::InvalidRange
+        );
+        assert_eq!(
+            err_code(PoissonStats::new(1, 1.0, f64::INFINITY)),
+            ErrorCode::InvalidRange
+        );
+        assert_eq!(
+            err_code(PoissonStats::from_counts_with_exposure(&[1, 2], &[1.0])),
+            ErrorCode::InvalidCount
+        );
+        assert_eq!(
+            err_code(PoissonStats::from_counts_with_exposure(
+                &[1, 2],
+                &[f64::MAX, f64::MAX]
+            )),
+            ErrorCode::InvalidRange
+        );
+        assert_eq!(
+            err_code(PoissonStats::from_counts(&[u64::MAX, 1])),
+            ErrorCode::InvalidCount
+        );
+        let stats = PoissonStats::from_counts(&[1]).unwrap();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                err_code(gamma_poisson_log_marginal_from_stats(bad, 1.0, stats)),
+                ErrorCode::InvalidShape
+            );
+            assert_eq!(
+                err_code(gamma_poisson_posterior_from_stats(1.0, bad, stats)),
+                ErrorCode::InvalidRate
+            );
+        }
+    }
+
+    const GAMMA_EXPONENTIAL_CASES: &[(f64, f64, &[f64])] = &[
+        (2.0, 3.0, &[1.0]),
+        (1.0, 1.0, &[0.4, 2.5, 0.9]),
+        (0.3, 2.0, &[0.0, 0.05, 1.7, 0.2]),
+        (10.0, 0.1, &[95.0, 104.5, 88.25]),
+        (4.0, 3.0, &[]),
+        (0.05, 0.01, &[12.0, 1e-9, 3.0]),
+    ];
+
+    #[test]
+    fn gamma_exponential_matches_numerical_integration() {
+        use crate::core::distribution::Exponential;
+        for &(shape, rate, data) in GAMMA_EXPONENTIAL_CASES {
+            if data.is_empty() {
+                assert_eq!(
+                    gamma_exponential_log_marginal(shape, rate, data).unwrap(),
+                    0.0
+                );
+                continue;
+            }
+            let prior = Gamma::new(shape, rate).unwrap();
+            let want = ln_integral(
+                |u: f64| {
+                    let lambda = u.exp();
+                    let like = Exponential::new(lambda).unwrap();
+                    prior.log_prob(&lambda) + u + data.iter().map(|x| like.log_prob(x)).sum::<f64>()
+                },
+                -60.0,
+                25.0,
+                60_000,
+            );
+            close_rel(
+                gamma_exponential_log_marginal(shape, rate, data).unwrap(),
+                want,
+                1e-9,
+            );
+        }
+    }
+
+    #[test]
+    fn gamma_exponential_one_point_is_lomax_and_integrates_to_one() {
+        for &(shape, rate) in &[(2.0f64, 3.0f64), (1.0, 1.0), (0.3, 2.0), (7.0, 0.25)] {
+            for &x in &[0.0f64, 1e-6, 0.5, 3.0, 1e4] {
+                let lomax = shape.ln() + shape * rate.ln() - (shape + 1.0) * (rate + x).ln();
+                close_rel(
+                    gamma_exponential_log_marginal(shape, rate, &[x]).unwrap(),
+                    lomax,
+                    1e-12,
+                );
+            }
+            // ∫₀^∞ p(x) dx over v = ln x.
+            let total = ln_integral(
+                |v: f64| gamma_exponential_log_marginal(shape, rate, &[v.exp()]).unwrap() + v,
+                -60.0,
+                250.0,
+                200_000,
+            );
+            close(total, 0.0, 1e-8);
+        }
+        // Two points under Gamma(1, 1): 2 / (1 + x₁ + x₂)³.
+        close(
+            gamma_exponential_log_marginal(1.0, 1.0, &[0.5, 1.5]).unwrap(),
+            (2.0f64 / 27.0).ln(),
+            1e-13,
+        );
+    }
+
+    #[test]
+    fn gamma_exponential_forms_agree_chain_and_rescale() {
+        use crate::core::distribution::Exponential;
+        let mut rng = StdRng::seed_from_u64(616);
+        for &(shape, rate) in &[(1.0, 1.0), (2.5, 0.7), (0.3, 2.0), (10.0, 0.1)] {
+            for n in 0..25usize {
+                let source = Exponential::new(shape / rate).unwrap();
+                let data: Vec<f64> = (0..n).map(|_| source.sample(&mut rng)).collect();
+                // Accumulated here, the way a caller keeps them.
+                let (mut count, mut sum) = (0u64, 0.0);
+                for &x in &data {
+                    count += 1;
+                    sum += x;
+                }
+                let all = gamma_exponential_log_marginal(shape, rate, &data).unwrap();
+                close_rel(
+                    gamma_exponential_log_marginal_from_stats(shape, rate, count, sum).unwrap(),
+                    all,
+                    1e-13,
+                );
+                let post = gamma_exponential_posterior(shape, rate, &data).unwrap();
+                assert_eq!(post.0, shape + n as f64);
+                close_rel(post.1, rate + sum, 1e-14);
+                assert_eq!(
+                    gamma_exponential_posterior_from_stats(shape, rate, count, sum).unwrap(),
+                    (shape + n as f64, rate + sum)
+                );
+
+                // Evidence is additive over any split, and order does not matter.
+                for split in 0..=data.len() {
+                    let (first, second) = data.split_at(split);
+                    let (a1, b1) = gamma_exponential_posterior(shape, rate, first).unwrap();
+                    let chained = gamma_exponential_log_marginal(shape, rate, first).unwrap()
+                        + gamma_exponential_log_marginal(a1, b1, second).unwrap();
+                    close_rel(chained, all, 1e-11);
+                }
+                let mut reversed = data.clone();
+                reversed.reverse();
+                close_rel(
+                    gamma_exponential_log_marginal(shape, rate, &reversed).unwrap(),
+                    all,
+                    1e-12,
+                );
+                // Changing the unit of time rescales the rate's prior and
+                // adds the Jacobian.
+                let c = 37.5_f64;
+                let scaled: Vec<f64> = data.iter().map(|x| x * c).collect();
+                close_rel(
+                    gamma_exponential_log_marginal(shape, rate * c, &scaled).unwrap(),
+                    all - n as f64 * c.ln(),
+                    1e-11,
+                );
+            }
+        }
+        // Large n: finite, and equal to the plain lnΓ formula where that
+        // formula is still accurate.
+        let (a, b, n, s): (f64, f64, f64, f64) = (3.0, 2.0, 1e6, 4.2e5);
+        close_rel(
+            gamma_exponential_log_marginal_from_stats(a, b, 1_000_000, s).unwrap(),
+            lgamma(a + n) - lgamma(a) + a * b.ln() - (a + n) * (b + s).ln(),
+            1e-9,
+        );
+    }
+
+    #[test]
+    fn gamma_exponential_rejects_invalid_parameters_and_data() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                err_code(gamma_exponential_log_marginal(bad, 1.0, &[1.0])),
+                ErrorCode::InvalidShape
+            );
+            assert_eq!(
+                err_code(gamma_exponential_log_marginal(1.0, bad, &[1.0])),
+                ErrorCode::InvalidRate
+            );
+            assert_eq!(
+                err_code(gamma_exponential_posterior(bad, 1.0, &[1.0])),
+                ErrorCode::InvalidShape
+            );
+            assert_eq!(
+                err_code(gamma_exponential_log_marginal_from_stats(1.0, bad, 1, 1.0)),
+                ErrorCode::InvalidRate
+            );
+            assert_eq!(
+                err_code(gamma_exponential_posterior_from_stats(bad, 1.0, 1, 1.0)),
+                ErrorCode::InvalidShape
+            );
+        }
+        // Data outside the support: zero density for the marginals, an error
+        // for the posteriors; the same for statistics no such data can have.
+        for bad in [-0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                gamma_exponential_log_marginal(1.0, 1.0, &[0.5, bad]).unwrap(),
+                NEG_INF
+            );
+            assert_eq!(
+                err_code(gamma_exponential_posterior(1.0, 1.0, &[0.5, bad])),
+                ErrorCode::InvalidRange
+            );
+            assert_eq!(
+                gamma_exponential_log_marginal_from_stats(1.0, 1.0, 2, bad).unwrap(),
+                NEG_INF
+            );
+            assert_eq!(
+                err_code(gamma_exponential_posterior_from_stats(1.0, 1.0, 2, bad)),
+                ErrorCode::InvalidRange
+            );
+        }
+        assert_eq!(
+            gamma_exponential_log_marginal_from_stats(1.0, 1.0, 0, 2.0).unwrap(),
+            NEG_INF
+        );
+        assert_eq!(
+            err_code(gamma_exponential_posterior_from_stats(1.0, 1.0, 0, 2.0)),
+            ErrorCode::InvalidRange
+        );
+        assert_eq!(
+            gamma_exponential_posterior_from_stats(1.0, 1.0, 0, 0.0).unwrap(),
+            (1.0, 1.0)
+        );
+        // A sum that overflows is a density of zero, not NaN.
+        assert_eq!(
+            gamma_exponential_log_marginal(1.0, 1.0, &[f64::MAX, f64::MAX]).unwrap(),
+            NEG_INF
+        );
+        // Extreme but valid inputs never produce NaN.
+        for &scale in &[1e-150, 1e-8, 1.0, 1e8, 1e150] {
+            for &value in &[0.0, 1e-200, 1.0, 1e100, 1e300] {
+                let lp = gamma_exponential_log_marginal(scale, scale, &[value, value]).unwrap();
+                assert!(!lp.is_nan(), "scale {scale}, value {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn normal_statistics_reject_invalid_inputs() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                err_code(NormalStats::new(2, bad, 1.0)),
+                ErrorCode::InvalidMean
+            );
+            assert_eq!(
+                err_code(NormalStats::from_sums(2, bad, 1.0)),
+                ErrorCode::InvalidMean
+            );
+            assert_eq!(
+                err_code(NormalStats::from_data(&[0.5, bad])),
+                ErrorCode::InvalidMean
+            );
+        }
+        for bad in [-1e-9, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                err_code(NormalStats::new(2, 0.0, bad)),
+                ErrorCode::InvalidVariance
+            );
+            assert_eq!(
+                err_code(NormalStats::from_sums(2, 0.0, bad)),
+                ErrorCode::InvalidVariance
+            );
+        }
+        // Finite data whose statistics are not.
+        assert_eq!(
+            err_code(NormalStats::from_data(&[f64::MAX, -f64::MAX])),
+            ErrorCode::InvalidMean
+        );
+        // Raw sums that cancel below zero are clamped, not rejected.
+        assert_eq!(
+            NormalStats::from_sums(2, 2.0, 1.999_999_999)
+                .unwrap()
+                .sum_sq_dev(),
+            0.0
+        );
+        let stats = NormalStats::new(2, 0.5, 1.0).unwrap();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                err_code(normal_normal_log_marginal_from_stats(0.0, bad, 1.0, stats)),
+                ErrorCode::InvalidVariance
+            );
+            assert_eq!(
+                err_code(normal_normal_posterior_from_stats(0.0, 1.0, bad, stats)),
+                ErrorCode::InvalidVariance
+            );
+            assert_eq!(
+                err_code(normal_inverse_gamma_log_marginal_from_stats(
+                    0.0, bad, 1.0, 1.0, stats
+                )),
+                ErrorCode::InvalidShape
+            );
+            assert_eq!(
+                err_code(normal_inverse_gamma_posterior_from_stats(
+                    0.0, 1.0, 1.0, bad, stats
+                )),
+                ErrorCode::InvalidRate
+            );
+        }
+        assert_eq!(
+            err_code(normal_normal_log_marginal_from_stats(
+                f64::NAN,
+                1.0,
+                1.0,
+                stats
+            )),
+            ErrorCode::InvalidMean
+        );
+        // A mean so far from the prior that the distance overflows: zero
+        // density, not NaN.
+        let far = NormalStats::new(2, f64::MAX, 1.0).unwrap();
+        assert_eq!(
+            normal_normal_log_marginal_from_stats(-f64::MAX, 1.0, 1.0, far).unwrap(),
+            NEG_INF
+        );
+        assert_eq!(
+            normal_inverse_gamma_log_marginal_from_stats(-f64::MAX, 1.0, 1.0, 1.0, far).unwrap(),
+            NEG_INF
+        );
+    }
+
+    /// The Beta and Dirichlet marginals already take sufficient statistics
+    /// (counts). Checked here against the raw observations they summarize:
+    /// the sequence forms against the product of sequential predictives, the
+    /// Beta-binomial over several trials against quadrature.
+    #[test]
+    fn count_statistics_agree_with_raw_sequences() {
+        use crate::core::distribution::Bernoulli;
+        let mut rng = StdRng::seed_from_u64(717);
+        for &(a, b) in &[(1.0, 1.0), (0.5, 2.0), (3.0, 0.2), (20.0, 35.0)] {
+            for n in [0usize, 1, 2, 7, 40] {
+                let flips: Vec<bool> = (0..n)
+                    .map(|_| Bernoulli::new(0.35).unwrap().sample(&mut rng))
+                    .collect();
+                let (mut s, mut f, mut urn) = (0u64, 0u64, 0.0);
+                for &flip in &flips {
+                    let p_true = (a + s as f64) / (a + b + (s + f) as f64);
+                    urn += if flip { p_true } else { 1.0 - p_true }.ln();
+                    if flip {
+                        s += 1
+                    } else {
+                        f += 1
+                    }
+                }
+                close_rel(beta_bernoulli_log_marginal(a, b, s, f).unwrap(), urn, 1e-12);
+                assert_eq!(
+                    beta_posterior(a, b, s, f).unwrap(),
+                    (a + s as f64, b + f as f64)
+                );
+            }
+        }
+        for alpha in [vec![1.0, 1.0, 1.0], vec![0.2, 3.0, 0.7, 1.5]] {
+            let source = Categorical::uniform(alpha.len()).unwrap();
+            let a_total: f64 = alpha.iter().sum();
+            for n in [0usize, 1, 5, 60] {
+                let mut counts = vec![0u64; alpha.len()];
+                let mut urn = 0.0;
+                for t in 0..n {
+                    let c = source.sample(&mut rng);
+                    urn += ((alpha[c] + counts[c] as f64) / (a_total + t as f64)).ln();
+                    counts[c] += 1;
+                }
+                close_rel(
+                    dirichlet_categorical_log_marginal(&alpha, &counts).unwrap(),
+                    urn,
+                    1e-12,
+                );
+            }
+        }
+        // Several binomial observations (kᵢ of nᵢ) with one success
+        // probability: statistics Σk, Σ(n − k) and Σ ln C(nᵢ, kᵢ).
+        let trials: &[(u64, u64)] = &[(3, 10), (0, 4), (7, 7), (12, 30)];
+        let (a, b) = (1.5, 2.5);
+        let prior = Beta::new(a, b).unwrap();
+        let want = ln_integral(
+            |p: f64| {
+                prior.log_prob(&p)
+                    + trials
+                        .iter()
+                        .map(|&(k, n)| Binomial::new(n, p).unwrap().log_prob(&k))
+                        .sum::<f64>()
+            },
+            1e-9,
+            1.0 - 1e-9,
+            400_000,
+        );
+        let successes: u64 = trials.iter().map(|&(k, _)| k).sum();
+        let failures: u64 = trials.iter().map(|&(k, n)| n - k).sum();
+        let ln_coefficients: f64 = trials
+            .iter()
+            .map(|&(k, n)| ln_multinomial_coefficient(&[k, n - k]).unwrap())
+            .sum();
+        close_rel(
+            beta_bernoulli_log_marginal(a, b, successes, failures).unwrap() + ln_coefficients,
+            want,
+            1e-7,
+        );
     }
 }
