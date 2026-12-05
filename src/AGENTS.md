@@ -19,6 +19,7 @@ src/
 │   ├── async_handler.rs # AsyncHandler trait and run_async (effects resolved by I/O)
 │   ├── handler.rs      # Handler trait and execution framework
 │   ├── interpreters.rs # Built-in model interpreters
+│   ├── observe_check.rs # Opt-in error for a repeated observation address
 │   ├── record.rs       # Per-site observation/factor weight records
 │   └── trace.rs        # Execution history management
 ├── inference/          # Inference algorithms
@@ -136,6 +137,12 @@ make bench
 - `ReplayHandler`: Deterministic replay with trace
 - `ScoreGivenTrace`: Compute log probabilities
 - Safe variants with enhanced error checking
+
+**`observe_check.rs`** - Repeated Observation Addresses
+
+- `CheckObservations` wraps any handler and counts observation addresses in an `ObservedAddresses`; `run_with_unique_observations` returns `Err(AddressConflict)` when one repeats
+- Opt-in: the built-in handlers keep adding repeated observations (documented in `record.md`, relied on by `tests/site_records.rs`), and `Trace` has no room for the bookkeeping
+- A wrapper handler: it must forward all five value types and `on_factor_at` with its address
 
 **`record.rs`** - Per-Site Weight Records
 

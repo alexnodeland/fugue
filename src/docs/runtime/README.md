@@ -132,6 +132,16 @@ An opt-in side channel for the weights a trace only keeps as flat sums.
 - `RecordSites` handler: wraps any handler, records, and forwards every site unchanged
 - `run_recorded` function: `run` that also returns the record
 
+### [Repeated Observation Addresses](crate::runtime::observe_check) - An Opt-In Check
+
+The built-in handlers add up observations made at one address. This check reports that as an error when it would be a mistake.
+
+**Core Types:**
+
+- `ObservedAddresses`: how often each observation address was visited, and the first to repeat
+- `CheckObservations` handler: wraps any handler, counts, and forwards every site unchanged
+- `run_with_unique_observations` function: `run` that returns `Err(AddressConflict)` on a repeated observation address
+
 ### [Async Interpretation](crate::runtime::async_handler) - Effects Resolved by I/O
 
 The same models, interpreted by a handler that awaits its effects instead of blocking a thread on each.
@@ -204,6 +214,7 @@ The runtime provides execution infrastructure for all inference algorithms:
 - **[Built-in Interpreters](interpreters.md)** - Five foundational handlers for all execution modes
 - **[Trace System](trace.md)** - Execution history recording with type-safe value access
 - **[Per-Site Records](crate::runtime::record)** - Per-address observation and factor log-weights
+- **[Repeated Observation Addresses](crate::runtime::observe_check)** - Opt-in error for an observation address visited twice
 
 ### Related Modules
 

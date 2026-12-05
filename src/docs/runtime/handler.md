@@ -273,7 +273,8 @@ fn on_sample_f64(&mut self, addr: &Address, dist: &dyn Distribution<f64>) -> f64
 
 ### Address Collisions
 
-- The same address used twice in a model is a serious error
+- The same sample address used twice in one execution is a serious error, and the built-in handlers reject it
+- A repeated observation address is accepted (the weights add); [`run_with_unique_observations`](crate::runtime::observe_check::run_with_unique_observations) reports one as an `AddressConflict` error when it would be a mistake
 - ReplayHandler and ScoreGivenTrace must handle missing addresses gracefully
 - Consider using `Result<T, HandlerError>` for handlers that can fail
 
