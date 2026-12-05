@@ -1,4 +1,5 @@
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/docs/core/distribution.md"))]
+use crate::core::conjugate::{beta_binomial_log_pmf, ln_polya_coefficient};
 use crate::core::numerical::{
     beta_i_and_complement, inverse_beta, inverse_gamma_p, regularized_beta,
     regularized_beta_complement, regularized_gamma_p, regularized_gamma_q, standard_normal_cdf,
@@ -2152,6 +2153,395 @@ impl Distribution<i64> for DiscreteUniform {
         }
     }
     fn clone_box(&self) -> Box<dyn Distribution<i64>> {
+        Box::new(*self)
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+}
+
+// =============================================================================
+// Overdispersed counts and a half-line scale prior: NegativeBinomial,
+// BetaBinomial, HalfNormal.
+//
+// The two count distributions are the Poisson and the Binomial with their
+// parameter integrated over a conjugate prior, which is what makes them the
+// usual likelihoods for counts that vary more than those two allow. Their
+// log-probabilities use the conjugate module's log-coefficient kernels, so a
+// large shape does not cancel.
+// =============================================================================
+
+/// The negative binomial distribution `NegativeBinomial(r, p)`: the number of
+/// failures before the `r`-th success in independent trials that each succeed
+/// with probability `p`.
+///
+/// `r` need not be an integer. It is also a Poisson whose rate has a
+/// `Gamma(r, p/(1 − p))` distribution (shape and rate), so it is the standard
+/// likelihood for counts with more variance than a Poisson: the variance is
+/// `mean·(1 + mean/r)`, and it approaches `Poisson(mean)` as `r → ∞`.
+/// [`NegativeBinomial::from_mean`] takes that mean and `r` directly.
+///
+/// Returns `u64`.
+///
+/// Mathematical Properties:
+/// - **Support**: {0, 1, 2, 3, ...}
+/// - **PMF**: P(X = k) = Γ(k + r) / (k!·Γ(r)) · pʳ · (1 − p)ᵏ
+/// - **Mean**: r·(1 − p)/p
+/// - **Variance**: r·(1 − p)/p²
+///
+/// `p = 1` is allowed and puts all mass on 0; `p = 0` is not a distribution.
+///
+/// Example:
+/// ```rust
+/// # use fugue::*;
+/// // Failures before the third success of a fair coin.
+/// let d = NegativeBinomial::new(3.0, 0.5).unwrap();
+/// // P(X = 2) = C(4, 2)·0.5³·0.5² = 6/32.
+/// assert!((d.log_prob(&2).exp() - 6.0 / 32.0).abs() < 1e-15);
+/// assert_eq!(d.mean(), 3.0);
+///
+/// // Overdispersed counts by mean and dispersion: mean 4, variance 4·(1 + 4/2) = 12.
+/// let counts = NegativeBinomial::from_mean(4.0, 2.0).unwrap();
+/// assert!((counts.p() - 1.0 / 3.0).abs() < 1e-15);
+///
+/// // As a likelihood, with a prior on the mean.
+/// let model = sample(addr!("rate"), Gamma::new(2.0, 0.5).unwrap()).bind(|rate| {
+///     observe(addr!("y"), NegativeBinomial::from_mean(rate, 5.0).unwrap(), 7u64)
+/// });
+/// # let _ = model;
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct NegativeBinomial {
+    /// Number of successes to wait for (shape, must be positive).
+    r: f64,
+    /// Probability of success on each trial (must be in (0, 1]).
+    p: f64,
+    /// `1 − p`, kept beside `p` so that neither loses its digits when the
+    /// other is close to 1.
+    q: f64,
+}
+impl NegativeBinomial {
+    /// Create a new negative binomial distribution with validated parameters:
+    /// `r > 0` and finite, `p` in `(0, 1]`.
+    pub fn new(r: f64, p: f64) -> crate::error::FugueResult<Self> {
+        Self::check_r(r)?;
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(crate::error::FugueError::invalid_parameters(
+                "NegativeBinomial",
+                "Probability must be in (0, 1]",
+                crate::error::ErrorCode::InvalidProbability,
+            )
+            .with_context("p", format!("{}", p))
+            .with_context("expected", "(0.0, 1.0]"));
+        }
+        Ok(NegativeBinomial { r, p, q: 1.0 - p })
+    }
+
+    /// Create a negative binomial distribution from its mean and the shape
+    /// `r`: `p = r/(r + mean)`, so the variance is `mean·(1 + mean/r)`.
+    ///
+    /// `mean` must be non-negative and finite (`0` puts all mass on 0), and
+    /// small enough relative to `r` that `p` does not underflow to 0.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let d = NegativeBinomial::from_mean(10.0, 2.5).unwrap();
+    /// assert!((d.mean() - 10.0).abs() < 1e-14);
+    /// assert!((d.p() - 0.2).abs() < 1e-15);
+    /// assert!(NegativeBinomial::from_mean(-1.0, 2.5).is_err());
+    /// ```
+    pub fn from_mean(mean: f64, r: f64) -> crate::error::FugueResult<Self> {
+        Self::check_r(r)?;
+        let p = r / (r + mean);
+        if !mean.is_finite() || mean < 0.0 || p <= 0.0 {
+            return Err(crate::error::FugueError::invalid_parameters(
+                "NegativeBinomial",
+                "Mean must be non-negative and finite, with r/(r + mean) above zero",
+                crate::error::ErrorCode::InvalidMean,
+            )
+            .with_context("mean", format!("{}", mean))
+            .with_context("r", format!("{}", r)));
+        }
+        Ok(NegativeBinomial {
+            r,
+            p,
+            q: mean / (r + mean),
+        })
+    }
+
+    fn check_r(r: f64) -> crate::error::FugueResult<()> {
+        if r <= 0.0 || !r.is_finite() {
+            return Err(crate::error::FugueError::invalid_parameters(
+                "NegativeBinomial",
+                "Shape r must be positive and finite",
+                crate::error::ErrorCode::InvalidShape,
+            )
+            .with_context("r", format!("{}", r))
+            .with_context("expected", "> 0.0 and finite"));
+        }
+        Ok(())
+    }
+
+    /// Get the shape `r` (the number of successes waited for).
+    pub fn r(&self) -> f64 {
+        self.r
+    }
+
+    /// Get the success probability.
+    pub fn p(&self) -> f64 {
+        self.p
+    }
+
+    /// The mean, `r·(1 − p)/p`.
+    pub fn mean(&self) -> f64 {
+        self.r * self.q / self.p
+    }
+}
+impl Distribution<u64> for NegativeBinomial {
+    fn sample(&self, rng: &mut dyn RngCore) -> u64 {
+        if self.r <= 0.0 || !self.r.is_finite() || self.p <= 0.0 || self.p > 1.0 || self.p.is_nan()
+        {
+            return 0;
+        }
+        if self.q <= 0.0 {
+            return 0; // p = 1: all mass on 0
+        }
+        // A Poisson whose rate is Gamma(shape r, scale (1 − p)/p).
+        let scale = self.q / self.p;
+        let rate = match RDGamma::new(self.r, scale) {
+            Ok(gamma) => gamma.sample(rng),
+            Err(_) => return 0,
+        };
+        if rate.is_nan() || rate <= 0.0 {
+            // A Gamma draw with a tiny shape can underflow to 0.
+            return 0;
+        }
+        if rate >= 9.0e15 {
+            // Past 2⁵³ a count is not representable as the f64 the Poisson
+            // sampler returns, and the Poisson noise (√rate) is below the
+            // spacing of the rate itself.
+            return rate as u64;
+        }
+        RDPoisson::new(rate).map_or(0, |poisson| poisson.sample(rng) as u64)
+    }
+    fn log_prob(&self, x: &u64) -> LogF64 {
+        if self.r <= 0.0 || !self.r.is_finite() || self.p.is_nan() || self.p <= 0.0 || self.p > 1.0
+        {
+            return f64::NEG_INFINITY;
+        }
+        let k = *x as f64;
+        if self.q <= 0.0 {
+            // p = 1: the general formula would form 0·ln 0.
+            return if *x == 0 { 0.0 } else { f64::NEG_INFINITY };
+        }
+        // ln p and ln(1 − p), each from whichever of the pair is the small one.
+        let ln_p = if self.q < 0.5 {
+            (-self.q).ln_1p()
+        } else {
+            self.p.ln()
+        };
+        let ln_q = if self.p < 0.5 {
+            (-self.p).ln_1p()
+        } else {
+            self.q.ln()
+        };
+        // ln[Γ(k + r) / (k!·Γ(r))] + r·ln p + k·ln(1 − p)
+        ln_polya_coefficient(self.r, k) + self.r * ln_p + k * ln_q
+    }
+    fn clone_box(&self) -> Box<dyn Distribution<u64>> {
+        Box::new(*self)
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+}
+
+/// The beta-binomial distribution `BetaBinomial(n, α, β)`: the number of
+/// successes in `n` trials whose success probability is itself drawn from
+/// `Beta(α, β)`.
+///
+/// It is the Binomial with its probability integrated out, so it is the
+/// likelihood for success counts with more variance than a Binomial (trials
+/// that share an unknown rate), and the posterior predictive of a Beta prior.
+/// It approaches `Binomial(n, α/(α + β))` as `α + β → ∞`, and
+/// `BetaBinomial(n, 1, 1)` is uniform on `{0, …, n}`.
+///
+/// Returns `u64`.
+///
+/// Mathematical Properties:
+/// - **Support**: {0, 1, ..., n}
+/// - **PMF**: P(X = k) = C(n, k) · B(k + α, n − k + β) / B(α, β)
+/// - **Mean**: n·α/(α + β)
+/// - **Variance**: n·α·β·(α + β + n) / ((α + β)²·(α + β + 1))
+///
+/// Example:
+/// ```rust
+/// # use fugue::*;
+/// // Uniform on {0, …, 10} under a flat prior on the success probability.
+/// let flat = BetaBinomial::new(10, 1.0, 1.0).unwrap();
+/// assert!((flat.log_prob(&3).exp() - 1.0 / 11.0).abs() < 1e-15);
+/// assert_eq!(flat.log_prob(&11), f64::NEG_INFINITY);
+///
+/// // The same number as the conjugate marginal likelihood.
+/// let d = BetaBinomial::new(20, 2.0, 5.0).unwrap();
+/// let marginal = beta_binomial_log_marginal(2.0, 5.0, 7, 20).unwrap();
+/// assert_eq!(d.log_prob(&7), marginal);
+///
+/// // Successes out of 20 for a unit whose rate varies around 2/7.
+/// let model = observe(addr!("successes"), d, 7u64);
+/// # let _ = model;
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct BetaBinomial {
+    /// Number of trials.
+    n: u64,
+    /// First shape parameter α of the Beta mixing distribution (must be positive).
+    alpha: f64,
+    /// Second shape parameter β of the Beta mixing distribution (must be positive).
+    beta: f64,
+}
+impl BetaBinomial {
+    /// Create a new beta-binomial distribution with validated parameters:
+    /// `alpha` and `beta` positive and finite.
+    pub fn new(n: u64, alpha: f64, beta: f64) -> crate::error::FugueResult<Self> {
+        if alpha <= 0.0 || !alpha.is_finite() || beta <= 0.0 || !beta.is_finite() {
+            return Err(crate::error::FugueError::invalid_parameters(
+                "BetaBinomial",
+                "Shape parameters alpha and beta must be positive and finite",
+                crate::error::ErrorCode::InvalidShape,
+            )
+            .with_context("alpha", format!("{}", alpha))
+            .with_context("beta", format!("{}", beta))
+            .with_context("expected", "> 0.0 and finite"));
+        }
+        Ok(BetaBinomial { n, alpha, beta })
+    }
+
+    /// Get the number of trials.
+    pub fn n(&self) -> u64 {
+        self.n
+    }
+
+    /// Get the first shape parameter α.
+    pub fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// Get the second shape parameter β.
+    pub fn beta(&self) -> f64 {
+        self.beta
+    }
+
+    fn has_valid_parameters(&self) -> bool {
+        self.alpha > 0.0 && self.alpha.is_finite() && self.beta > 0.0 && self.beta.is_finite()
+    }
+}
+impl Distribution<u64> for BetaBinomial {
+    fn sample(&self, rng: &mut dyn RngCore) -> u64 {
+        if !self.has_valid_parameters() {
+            return 0;
+        }
+        // A Binomial whose probability is Beta(α, β).
+        let mut p = RDBeta::new(self.alpha, self.beta).map_or(f64::NAN, |beta| beta.sample(rng));
+        if p.is_nan() {
+            // With tiny shapes both Gamma draws behind the Beta draw can
+            // underflow to 0. The Beta is then, to rounding, its limit: a
+            // point mass at 1 with probability α/(α + β), else at 0.
+            let at_one = Rng::gen::<f64>(rng) < self.alpha / (self.alpha + self.beta);
+            p = if at_one { 1.0 } else { 0.0 };
+        }
+        RDBinomial::new(self.n, p.clamp(0.0, 1.0)).map_or(0, |binomial| binomial.sample(rng))
+    }
+    fn log_prob(&self, x: &u64) -> LogF64 {
+        if !self.has_valid_parameters() || *x > self.n {
+            return f64::NEG_INFINITY;
+        }
+        beta_binomial_log_pmf(self.alpha, self.beta, *x, self.n)
+    }
+    fn clone_box(&self) -> Box<dyn Distribution<u64>> {
+        Box::new(*self)
+    }
+    fn as_any(&self) -> Option<&dyn Any> {
+        Some(self)
+    }
+}
+
+/// The half-normal distribution `HalfNormal(σ)`: the absolute value of a
+/// `Normal(0, σ)` variable.
+///
+/// A weakly informative prior for a scale (a standard deviation, a noise
+/// level): it keeps the parameter non-negative, has its mode at zero and,
+/// unlike a half-Cauchy, light tails.
+///
+/// Mathematical Properties:
+/// - **Support**: [0, +∞)
+/// - **PDF**: f(x) = √(2/π)/σ · exp(−x²/(2σ²))
+/// - **Mean**: σ·√(2/π)
+/// - **Variance**: σ²·(1 − 2/π)
+///
+/// Example:
+/// ```rust
+/// # use fugue::*;
+/// let d = HalfNormal::new(2.0).unwrap();
+/// // Twice the Normal(0, σ) density on the non-negative half-line, zero below it.
+/// let normal = Normal::new(0.0, 2.0).unwrap();
+/// assert!((d.log_prob(&1.5) - (normal.log_prob(&1.5) + std::f64::consts::LN_2)).abs() < 1e-15);
+/// assert_eq!(d.log_prob(&-0.1), f64::NEG_INFINITY);
+///
+/// // A prior on a noise scale.
+/// let model = sample(addr!("sigma"), HalfNormal::new(1.0).unwrap())
+///     .bind(|sigma| observe(addr!("y"), Normal::new(0.0, sigma.max(1e-9)).unwrap(), 0.7));
+/// # let _ = model;
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct HalfNormal {
+    /// Scale σ: the standard deviation of the underlying Normal (must be positive).
+    sigma: f64,
+}
+impl HalfNormal {
+    /// Create a new half-normal distribution with validated parameters:
+    /// `sigma` positive and finite.
+    pub fn new(sigma: f64) -> crate::error::FugueResult<Self> {
+        if sigma <= 0.0 || !sigma.is_finite() {
+            return Err(crate::error::FugueError::invalid_parameters(
+                "HalfNormal",
+                "Scale (sigma) must be positive and finite",
+                crate::error::ErrorCode::InvalidVariance,
+            )
+            .with_context("sigma", format!("{}", sigma))
+            .with_context("expected", "> 0.0 and finite"));
+        }
+        Ok(HalfNormal { sigma })
+    }
+
+    /// Get the scale σ of the underlying Normal.
+    pub fn sigma(&self) -> f64 {
+        self.sigma
+    }
+}
+impl Distribution<f64> for HalfNormal {
+    fn support(&self) -> Support {
+        Support::Positive
+    }
+    fn sample(&self, rng: &mut dyn RngCore) -> f64 {
+        if self.sigma <= 0.0 || !self.sigma.is_finite() {
+            return f64::NAN;
+        }
+        RDNormal::new(0.0, self.sigma).unwrap().sample(rng).abs()
+    }
+    fn log_prob(&self, x: &f64) -> LogF64 {
+        if self.sigma <= 0.0 || !self.sigma.is_finite() || !x.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        if *x < 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        // ln √(2/π) − ln σ − x²/(2σ²)
+        const LN_SQRT_2_OVER_PI: f64 = -0.225_791_352_644_727_43;
+        let z = x / self.sigma;
+        LN_SQRT_2_OVER_PI - self.sigma.ln() - 0.5 * z * z
+    }
+    fn clone_box(&self) -> Box<dyn Distribution<f64>> {
         Box::new(*self)
     }
     fn as_any(&self) -> Option<&dyn Any> {

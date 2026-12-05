@@ -243,7 +243,7 @@ fn ln_gamma_ratio(z: f64, a: f64, b: f64) -> f64 {
 /// can still partly cancel, by at most a factor of about `ln(x + m)` and only
 /// when `x` and `m` are of the same size, in which case the result is itself of
 /// order `m` and keeps its relative accuracy.
-fn ln_polya_coefficient(x: f64, m: f64) -> f64 {
+pub(crate) fn ln_polya_coefficient(x: f64, m: f64) -> f64 {
     if m == 0.0 {
         return 0.0;
     }
@@ -653,7 +653,14 @@ pub fn beta_binomial_log_marginal(a: f64, b: f64, k: u64, n: u64) -> FugueResult
     if k > n {
         return Ok(f64::NEG_INFINITY);
     }
-    Ok(dm_log_marginal(&[a, b], a + b, &[k, n - k], n))
+    Ok(beta_binomial_log_pmf(a, b, k, n))
+}
+
+/// The beta-binomial log-pmf for validated `a, b > 0` and `k ≤ n`: the kernel
+/// behind [`beta_binomial_log_marginal`] and the
+/// [`BetaBinomial`](crate::core::distribution::BetaBinomial) distribution.
+pub(crate) fn beta_binomial_log_pmf(a: f64, b: f64, k: u64, n: u64) -> f64 {
+    dm_log_marginal(&[a, b], a + b, &[k, n - k], n)
 }
 
 /// Log probability of **one particular sequence** of Bernoulli trials with

@@ -28,9 +28,9 @@ pub use core::conjugate::{
     sample_dirichlet, Dirichlet, Multinomial,
 };
 pub use core::distribution::{
-    Bernoulli, Beta, Binomial, Categorical, Cauchy, Cdf, ChiSquared, DiscreteUniform, Distribution,
-    Exponential, Gamma, InverseGamma, Laplace, LogNormal, Normal, Poisson, StudentT, Support,
-    Uniform, Weibull, WithMeta,
+    Bernoulli, Beta, BetaBinomial, Binomial, Categorical, Cauchy, Cdf, ChiSquared, DiscreteUniform,
+    Distribution, Exponential, Gamma, HalfNormal, InverseGamma, Laplace, LogNormal,
+    NegativeBinomial, Normal, Poisson, StudentT, Support, Uniform, Weibull, WithMeta,
 };
 pub use core::model::{
     factor, factor_at, guard, observe, pure, sample, sample_bool, sample_f64, sample_i64,

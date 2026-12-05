@@ -864,6 +864,27 @@ impl Validate for DiscreteUniform {
     }
 }
 
+// `NegativeBinomial`, `BetaBinomial` and `HalfNormal` validate through their
+// own constructors, so these impls cannot drift from them.
+
+impl Validate for NegativeBinomial {
+    fn validate(&self) -> FugueResult<()> {
+        NegativeBinomial::new(self.r(), self.p()).map(|_| ())
+    }
+}
+
+impl Validate for BetaBinomial {
+    fn validate(&self) -> FugueResult<()> {
+        BetaBinomial::new(self.n(), self.alpha(), self.beta()).map(|_| ())
+    }
+}
+
+impl Validate for HalfNormal {
+    fn validate(&self) -> FugueResult<()> {
+        HalfNormal::new(self.sigma()).map(|_| ())
+    }
+}
+
 // #66: the vector-valued `Dirichlet` and `Multinomial` (`core::conjugate`)
 // validate through the same functions their `new()` constructors call, so these
 // impls cannot drift from the constructors.
