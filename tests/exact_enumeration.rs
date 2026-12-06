@@ -638,6 +638,34 @@ fn a_model_that_changes_between_runs_is_reported() {
         ),
     }
 
+    // The first run gives both values of the site positive probability;
+    // later runs give the second value none, so the value the path records
+    // for the second run is no longer possible. Dropping that branch would
+    // return one assignment with evidence 0.5 for a model that has no fixed
+    // meaning.
+    let calls = AtomicUsize::new(0);
+    let reweighting = || {
+        let p = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            0.5
+        } else {
+            0.0
+        };
+        sample(addr!("a"), Bernoulli::new(p).unwrap())
+    };
+    match enumerate_posterior(reweighting, 10) {
+        Err(error) => assert_eq!(
+            error,
+            EnumerationError::NotDeterministic {
+                expected: addr!("a"),
+                found: Some(addr!("a")),
+            }
+        ),
+        Ok(posterior) => panic!(
+            "expected NotDeterministic, got {} assignments",
+            posterior.len()
+        ),
+    }
+
     // Later runs end after the first site, before the second one the path
     // records.
     let calls = AtomicUsize::new(0);

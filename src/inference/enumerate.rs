@@ -439,7 +439,13 @@ impl Run<'_> {
             };
             let logp = dist.log_prob(&value);
             if logp.is_nan() || logp == f64::NEG_INFINITY {
-                return Ok(None);
+                // The path records only values that had positive probability
+                // when the site was first reached with these earlier choices,
+                // so a zero here means the site's distribution has changed.
+                return Err(EnumerationError::NotDeterministic {
+                    expected: level.address.clone(),
+                    found: Some(addr.clone()),
+                });
             }
             (value, logp)
         } else {
