@@ -137,8 +137,9 @@ pub(crate) struct FuncEntry {
 ///
 /// [`Registry::new`] (also `Default`) holds the built-ins: the distributions
 /// `Normal`, `Uniform`, `LogNormal`, `Exponential`, `Beta`, `Gamma`,
-/// `InverseGamma`, `StudentT`, `Cauchy`, `Laplace`, `Weibull`, `ChiSquared`
-/// (`f64` sites), `Bernoulli` (`bool`), `Binomial`, `Poisson` (`u64`),
+/// `InverseGamma`, `StudentT`, `Cauchy`, `Laplace`, `Weibull`, `ChiSquared`,
+/// `HalfNormal` (`f64` sites), `Bernoulli` (`bool`), `Binomial`, `Poisson`,
+/// `NegativeBinomial`, `BetaBinomial` (`u64`),
 /// `Categorical` (`usize`) and `DiscreteUniform` (`i64`), with fugue's
 /// constructors and parameterizations; and the functions `exp`, `ln` (alias
 /// `log`), `sqrt`, `abs`, `floor`, `sin`, `cos`, `tanh` (one argument) and
@@ -354,6 +355,7 @@ fn register_builtins(r: &mut Registry) {
     f64_dist!("Weibull", Weibull, 2);
     f64_dist!("Exponential", Exponential, 1);
     f64_dist!("ChiSquared", ChiSquared, 1);
+    f64_dist!("HalfNormal", HalfNormal, 1);
     f64_dist!("StudentT", StudentT, 3);
 
     r.register_distribution("Bernoulli", SiteType::Bool, Arity::Exact(1), |a| {
@@ -371,6 +373,25 @@ fn register_builtins(r: &mut Registry) {
             .as_u64()
             .ok_or_else(|| format!("Binomial n must be a non-negative integer, got {}", a[0]))?;
         Binomial::new(n, num(a, 1, "Binomial")?)
+            .map(|d| HostDist::U64(Box::new(d)))
+            .map_err(|e| e.to_string())
+    });
+    r.register_distribution("NegativeBinomial", SiteType::U64, Arity::Exact(2), |a| {
+        NegativeBinomial::new(
+            num(a, 0, "NegativeBinomial")?,
+            num(a, 1, "NegativeBinomial")?,
+        )
+        .map(|d| HostDist::U64(Box::new(d)))
+        .map_err(|e| e.to_string())
+    });
+    r.register_distribution("BetaBinomial", SiteType::U64, Arity::Exact(3), |a| {
+        let n = a[0].as_u64().ok_or_else(|| {
+            format!(
+                "BetaBinomial n must be a non-negative integer, got {}",
+                a[0]
+            )
+        })?;
+        BetaBinomial::new(n, num(a, 1, "BetaBinomial")?, num(a, 2, "BetaBinomial")?)
             .map(|d| HostDist::U64(Box::new(d)))
             .map_err(|e| e.to_string())
     });
@@ -443,12 +464,15 @@ mod tests {
             ("Bernoulli", SiteType::Bool),
             ("Poisson", SiteType::U64),
             ("Binomial", SiteType::U64),
+            ("NegativeBinomial", SiteType::U64),
+            ("BetaBinomial", SiteType::U64),
+            ("HalfNormal", SiteType::F64),
             ("Categorical", SiteType::Usize),
             ("DiscreteUniform", SiteType::I64),
         ] {
             assert_eq!(r.distribution_site_type(name), Some(site), "{name}");
         }
-        assert_eq!(r.dists.len(), 17);
+        assert_eq!(r.dists.len(), 20);
         for f in [
             "exp", "ln", "log", "sqrt", "abs", "floor", "sin", "cos", "tanh", "pow", "min", "max",
         ] {
@@ -466,6 +490,33 @@ mod tests {
         assert!(build("Normal", &[Value::from(vec![1.0]), Value::F64(1.0)]).is_err());
         assert!(build("Binomial", &[Value::F64(2.5), Value::F64(0.5)]).is_err());
         assert!(build("Binomial", &[Value::Int(-1), Value::F64(0.5)]).is_err());
+        assert!(build("NegativeBinomial", &[Value::F64(2.5), Value::F64(0.0)]).is_err());
+        assert!(build(
+            "BetaBinomial",
+            &[Value::F64(2.5), Value::F64(1.0), Value::F64(1.0)]
+        )
+        .is_err());
+        assert!(build(
+            "BetaBinomial",
+            &[Value::Int(4), Value::F64(0.0), Value::F64(1.0)]
+        )
+        .is_err());
+        assert!(build("HalfNormal", &[Value::F64(-1.0)]).is_err());
+        assert!(matches!(
+            build("NegativeBinomial", &[Value::F64(2.5), Value::F64(0.3)]),
+            Ok(HostDist::U64(_))
+        ));
+        assert!(matches!(
+            build(
+                "BetaBinomial",
+                &[Value::Int(4), Value::F64(2.0), Value::F64(1.0)]
+            ),
+            Ok(HostDist::U64(_))
+        ));
+        assert!(matches!(
+            build("HalfNormal", &[Value::F64(2.0)]),
+            Ok(HostDist::F64(_))
+        ));
         assert!(build("DiscreteUniform", &[Value::F64(0.5), Value::Int(3)]).is_err());
         let many = Value::from(vec![1.0 / 100.0; 100]);
         match build("Categorical", &[many]) {

@@ -7,8 +7,10 @@
 //! `Gamma::new(shape, rate)` silently treated as `Gamma(shape, scale)`, or
 //! `Poisson` sampling with variance instead of rate) would have been
 //! invisible to the test suite as long as sampled values stayed
-//! finite/in-support. This file exercises all 17 distributions exported from
-//! `src/core/distribution.rs`:
+//! finite/in-support. This file exercises the 17 distributions exported from
+//! `src/core/distribution.rs` when it was written (`NegativeBinomial`,
+//! `BetaBinomial` and `HalfNormal`, added since, have their sampler checks in
+//! `tests/overdispersed_and_half_normal.rs`):
 //!
 //! - **Continuous** (12): a one-sample Kolmogorov-Smirnov test of `n = 5000`
 //!   seeded draws against the distribution's own analytic CDF, at

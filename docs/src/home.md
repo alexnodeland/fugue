@@ -33,7 +33,7 @@
 ## About Fugue
 
 - 🧩 **Monadic PPL**: Compose probabilistic programs as pure `Model` values, then interpret them with pluggable handlers — effects are *interpreted*, never performed by the model itself
-- 🔒 **Type-Safe Distributions**: 17 built-in distributions with natural return types (`Bernoulli` → `bool`, `Poisson` → `u64`, `Categorical` → `usize`) — the type system tracks what each draw *is*
+- 🔒 **Type-Safe Distributions**: 20 built-in distributions with natural return types (`Bernoulli` → `bool`, `Poisson` → `u64`, `Categorical` → `usize`) — the type system tracks what each draw *is*
 - 📊 **Multiple Inference Methods**: adaptive Metropolis–Hastings, **Hamiltonian Monte Carlo**, Sequential Monte Carlo (with an unbiased log-evidence estimate), Variational Inference (support-matched guide families), and importance-weighted ABC-SMC (see [Advanced Inference](./tutorials/advanced-inference/README.md))
 - 🔍 **Comprehensive Diagnostics**: split-R̂ convergence, autocorrelation-based effective sample size, Geweke, and closed-form validation
 - 🌀 **Stack-Safe Interpreter**: a trampolined runtime evaluates models in O(1) stack depth — 100 000-site programs run without overflowing

@@ -238,8 +238,9 @@ Reading is strict:
 
 [`Registry::new`] holds the built-in distributions — `Normal`, `Uniform`,
 `LogNormal`, `Exponential`, `Beta`, `Gamma`, `InverseGamma`, `StudentT`,
-`Cauchy`, `Laplace`, `Weibull`, `ChiSquared`, `Bernoulli`, `Binomial`,
-`Poisson`, `Categorical`, `DiscreteUniform`, with fugue's constructors and
+`Cauchy`, `Laplace`, `Weibull`, `ChiSquared`, `HalfNormal`, `Bernoulli`,
+`Binomial`, `Poisson`, `NegativeBinomial`, `BetaBinomial`, `Categorical`,
+`DiscreteUniform`, with fugue's constructors and
 parameterizations — and the functions `exp`, `ln`/`log`, `sqrt`, `abs`,
 `floor`, `sin`, `cos`, `tanh`, `pow`, `min`, `max` (on `f64`).
 `Categorical` takes its probabilities as arguments or as one array of any

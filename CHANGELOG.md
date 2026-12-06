@@ -167,6 +167,31 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
   against exact finite sums before writing anything; `tests/special_functions.rs`
   asserts the stated bounds.
 
+- **Three distributions: `NegativeBinomial`, `BetaBinomial` and
+  `HalfNormal`**, exported at the crate root, each with a validating `new`,
+  `Validate`, `as_any` and a runnable example, and registered by name in the
+  `program` feature's built-in registry. `NegativeBinomial::new(r, p)` is the
+  number of failures before the `r`-th success (`r` real, `p` in `(0, 1]`,
+  returning `u64`), and `NegativeBinomial::from_mean(mean, r)` builds the
+  same distribution from its mean, with variance `mean·(1 + mean/r)`: the
+  usual likelihood for counts that vary more than a Poisson allows.
+  `BetaBinomial::new(n, alpha, beta)` is the number of successes in `n`
+  trials whose probability is `Beta(alpha, beta)`: the Binomial with its
+  probability integrated out, the same number as
+  `beta_binomial_log_marginal`. `HalfNormal::new(sigma)` is `|Normal(0, σ)|`
+  on `[0, ∞)`, a light-tailed prior for a scale, with `Support::Positive`.
+  The count log-probabilities use the conjugate module's log-coefficient
+  kernels, so a large shape does not cancel (`NegativeBinomial` stays within
+  `O(1/r)` of `Poisson` at `r = 10¹⁴`), and the degenerate ends are exact
+  (`p = 1` puts all mass on 0 without forming `0·ln 0`). The samplers are the
+  mixtures the distributions are defined by (a Poisson with a Gamma rate, a
+  Binomial with a Beta probability), with the underflowing draws of tiny
+  shapes handled rather than unwrapped. Tested in
+  `tests/overdispersed_and_half_normal.rs` against exact sums of the mass
+  functions (total mass, mean, variance), closed forms built without the
+  code under test, the Poisson and Binomial limits, quadrature of the
+  half-normal density, and each sampler's moments and frequencies.
+
 ## [0.2.4] - 2026-10-08
 
 ### Performance

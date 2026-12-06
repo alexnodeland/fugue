@@ -17,11 +17,11 @@
 use fugue::*;
 
 /// The number of concrete distribution types re-exported from the crate root
-/// (`src/lib.rs`), excluding the `Distribution` trait itself: the 17 scalar
+/// (`src/lib.rs`), excluding the `Distribution` trait itself: the 20 scalar
 /// distributions of `core::distribution` plus `Dirichlet` and `Multinomial`
 /// from `core::conjugate` (#66). Keep in lockstep with the enumeration in
 /// `validate_all_exported_distributions`.
-const EXPORTED_DISTRIBUTION_COUNT: usize = 19;
+const EXPORTED_DISTRIBUTION_COUNT: usize = 22;
 
 #[test]
 fn validate_all_exported_distributions() {
@@ -50,6 +50,10 @@ fn validate_all_exported_distributions() {
         ChiSquared::new(4.0).unwrap().validate().is_ok(),
         InverseGamma::new(3.0, 2.0).unwrap().validate().is_ok(),
         DiscreteUniform::new(1, 6).unwrap().validate().is_ok(),
+        // --- overdispersed counts and the half-normal scale prior ---
+        NegativeBinomial::new(3.0, 0.4).unwrap().validate().is_ok(),
+        BetaBinomial::new(10, 2.0, 3.0).unwrap().validate().is_ok(),
+        HalfNormal::new(1.5).unwrap().validate().is_ok(),
         // --- the vector-valued pair added by #66 (core::conjugate) ---
         Dirichlet::new(vec![1.0, 2.0, 3.0])
             .unwrap()

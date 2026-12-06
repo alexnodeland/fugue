@@ -31,9 +31,12 @@ Each distribution returns its **mathematically appropriate type**, enabling:
 | **Binary decisions**          | `Bernoulli`          | `bool`      | Natural branching logic        |
 | **Count processes**           | `Poisson`            | `u64`       | Direct arithmetic on counts    |
 | **Success counting**          | `Binomial`           | `u64`       | Natural trial counting         |
+| **Overdispersed counts**      | `NegativeBinomial`   | `u64`       | Variance above the Poisson's   |
+| **Overdispersed successes**   | `BetaBinomial`       | `u64`       | Trials sharing an unknown rate |
 | **Category selection**        | `Categorical`        | `usize`     | Safe array/vec indexing        |
 | **Continuous parameters**     | `Normal`             | `f64`       | Standard continuous modeling   |
 | **Positive scales**           | `LogNormal`, `Gamma` | `f64`       | Natural for variance, rates    |
+| **Scale priors**              | `HalfNormal`         | `f64`       | Non-negative, light-tailed     |
 | **Probabilities/proportions** | `Beta`               | `f64`       | Conjugate priors for Bernoulli |
 | **Waiting times**             | `Exponential`        | `f64`       | Memoryless processes           |
 | **Bounded intervals**         | `Uniform`            | `f64`       | Uninformative priors           |
