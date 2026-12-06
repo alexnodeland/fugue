@@ -134,6 +134,39 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
   closed form have mean square 0.84 (asserted within 0.5 to 2.5) with at
   least 95% inside three standard errors.
 
+- **Cumulative distribution functions and quantiles: the `Cdf` trait**,
+  exported at the crate root, with `cdf(&x)` for `P(X ≤ x)`, `survival(&x)`
+  for `P(X > x)` and `quantile(p)` for the smallest `x` with `cdf(x) ≥ p`. It
+  is implemented for `Normal`, `Gamma`, `Beta`, `StudentT`, `Poisson` and
+  `Binomial`, and for a `WithMeta` around any of them, which covers credible
+  intervals, tail probabilities, p-values and sampling by inversion without
+  leaving the crate. `survival` is computed directly rather than as
+  `1 − cdf`, so both tails keep their relative accuracy (`P(Z > 10)` for a
+  standard normal is `7.6·10⁻²⁴`, where the subtraction gives `0`), and
+  continuous quantiles are solved on a logarithmic scale in the tail that `p`
+  is in, so `quantile(cdf(x))` returns `x` far into a lower tail. `quantile`
+  returns `Err` (`InvalidProbability`) for a `p` outside `[0, 1]`; a value
+  outside the support is not an error (`cdf` is `0` below it and `1` above).
+  `Cdf` is a separate trait, not new methods on `Distribution`, so existing
+  implementations of `Distribution` are unaffected and a distribution without
+  an accurate CDF has none rather than a silent default.
+- **Special functions in `core::numerical`**: `erf`, `erfc` (`libm`'s),
+  `regularized_gamma_p` and `regularized_gamma_q` (the regularized incomplete
+  gamma function and its complement), `regularized_beta` and
+  `regularized_beta_complement` (the regularized incomplete beta function and
+  its complement), `standard_normal_cdf` and `standard_normal_quantile`. Each
+  complement is computed directly. Each function's documentation states its
+  accuracy as measured against 50-digit reference values: relative error
+  below `3·10⁻¹³` for the incomplete gamma function with shapes from `10⁻⁶`
+  to `10⁶`, and for the incomplete beta function with shapes from `0.1` to
+  `10⁴` (below `10⁻¹²` up to `10⁶`, below `5·10⁻¹²` down to `10⁻³`), far
+  tails included. The reference tables are committed in
+  `tests/refs/special_functions.rs` together with their generator,
+  `tests/gen_special_function_refs.py`, which sums the functions in 50-digit
+  arithmetic and checks those sums against mpmath's own implementations and
+  against exact finite sums before writing anything; `tests/special_functions.rs`
+  asserts the stated bounds.
+
 ## [0.2.4] - 2026-10-08
 
 ### Performance

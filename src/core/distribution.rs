@@ -1,4 +1,9 @@
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/docs/core/distribution.md"))]
+use crate::core::numerical::{
+    beta_i_and_complement, inverse_beta, inverse_gamma_p, regularized_beta,
+    regularized_beta_complement, regularized_gamma_p, regularized_gamma_q, standard_normal_cdf,
+    standard_normal_quantile,
+};
 use rand::{Rng, RngCore};
 use rand_distr::{
     Beta as RDBeta, Binomial as RDBinomial, Cauchy as RDCauchy, ChiSquared as RDChiSquared,
@@ -2307,6 +2312,416 @@ where
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
+    }
+}
+
+// =============================================================================
+// Cumulative distribution functions and quantiles
+//
+// `Cdf` is a separate trait rather than three more methods on `Distribution`
+// because not every distribution has a cheap, accurate CDF, and a default
+// method that returned `NaN` would turn a missing implementation into a
+// silent wrong answer. A distribution implements it when it can do so to the
+// accuracy stated on the trait.
+// =============================================================================
+
+/// Cumulative probabilities and quantiles of a univariate distribution.
+///
+/// - [`cdf`](Cdf::cdf)`(x)` is `P(X ≤ x)`.
+/// - [`survival`](Cdf::survival)`(x)` is `P(X > x) = 1 − cdf(x)`, computed
+///   directly so that an upper tail keeps its digits: for a standard normal,
+///   `survival(&10.0)` is about `7.6·10⁻²⁴`, where `1.0 - cdf(&10.0)` is `0`.
+/// - [`quantile`](Cdf::quantile)`(p)` is the smallest `x` with `cdf(x) ≥ p`.
+///   For a continuous distribution that is the inverse of `cdf`; for a
+///   discrete one it is the smallest count whose cumulative probability
+///   reaches `p`. `quantile(0.0)` is the lower end of the support and
+///   `quantile(1.0)` the upper end (`±∞` for an unbounded continuous
+///   distribution, `u64::MAX` standing for `+∞` for an unbounded count).
+///
+/// Implemented for [`Normal`], [`Gamma`], [`Beta`], [`StudentT`],
+/// [`Poisson`] and [`Binomial`], and for a [`WithMeta`] around any of them.
+/// A value outside the support is not an error: `cdf` is `0` below it and
+/// `1` above it. A `NaN` argument gives `NaN`.
+///
+/// **Accuracy.** These are thin layers over the special functions of
+/// [`core::numerical`](crate::core::numerical), whose error bounds, measured
+/// against 50-digit reference values, are stated there. In short, as a
+/// relative error in each of `cdf` and `survival`, however small: Normal a few
+/// ulps for `|z| ≤ 5`, growing as `z²·10⁻¹⁶` in the far tail; Gamma and
+/// Poisson below `3·10⁻¹³` for shapes or counts up to `10⁶`; Beta, Student-t
+/// and Binomial below `3·10⁻¹³` for shapes, degrees of freedom or trial
+/// counts up to `10⁴`, and below `10⁻¹²` up to `10⁶`. Continuous quantiles
+/// are solved on a logarithmic scale in the tail that `p` is in and agree
+/// with the reference values to `10⁻¹²`, so `quantile(cdf(x))` returns `x`,
+/// far lower tails included, wherever `cdf(x)` itself still determines `x`.
+/// A `p` within rounding of 1 does not: use the symmetry of the
+/// distribution, or `survival`, for upper tails. A continuous quantile
+/// smaller than the smallest normal `f64` is returned as `0`.
+///
+/// # Example
+///
+/// ```rust
+/// # use fugue::*;
+/// let z = Normal::standard();
+/// assert!((z.cdf(&1.959_963_984_540_054) - 0.975).abs() < 1e-15);
+/// assert!((z.quantile(0.975).unwrap() - 1.959_963_984_540_054).abs() < 1e-14);
+///
+/// // An upper tail: 1 − cdf has no digits left, survival has them all.
+/// assert_eq!(1.0 - z.cdf(&10.0), 0.0);
+/// assert!((z.survival(&10.0) / 7.619_853_024_160_527e-24 - 1.0).abs() < 1e-13);
+///
+/// // A 90% posterior interval for a rate with a Gamma(9, 3.5) posterior.
+/// let posterior = Gamma::new(9.0, 3.5).unwrap();
+/// let (lo, hi) = (posterior.quantile(0.05).unwrap(), posterior.quantile(0.95).unwrap());
+/// assert!(lo < 9.0 / 3.5 && 9.0 / 3.5 < hi);
+/// assert!((posterior.cdf(&hi) - posterior.cdf(&lo) - 0.9).abs() < 1e-12);
+///
+/// // Counts: P(X ≤ 2) for Poisson(4.5), and the smallest count covering 99%.
+/// let arrivals = Poisson::new(4.5).unwrap();
+/// let p2 = (-4.5f64).exp() * (1.0 + 4.5 + 4.5 * 4.5 / 2.0);
+/// assert!((arrivals.cdf(&2) - p2).abs() < 1e-15);
+/// assert_eq!(arrivals.quantile(0.99).unwrap(), 10);
+///
+/// // A probability outside [0, 1] is an error.
+/// assert!(z.quantile(1.5).is_err());
+/// ```
+pub trait Cdf<T>: Distribution<T> {
+    /// The cumulative distribution function, `P(X ≤ x)`.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let b = Beta::new(2.0, 1.0).unwrap(); // density 2x on [0, 1]
+    /// assert!((b.cdf(&0.5) - 0.25).abs() < 1e-15);
+    /// assert_eq!(b.cdf(&-1.0), 0.0);
+    /// assert_eq!(b.cdf(&2.0), 1.0);
+    /// ```
+    fn cdf(&self, x: &T) -> f64;
+
+    /// The survival function, `P(X > x)`, computed without subtracting
+    /// [`cdf`](Cdf::cdf) from 1.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// // P(X > 60) for Poisson(4.5) is about 1.7·10⁻⁴⁶; 1 − cdf would be 0.
+    /// let tail = Poisson::new(4.5).unwrap().survival(&60);
+    /// assert!((tail / 1.655_066_031_942_439e-46 - 1.0).abs() < 1e-12);
+    /// ```
+    fn survival(&self, x: &T) -> f64;
+
+    /// The quantile function: the smallest `x` with `cdf(x) ≥ p`.
+    ///
+    /// # Errors
+    ///
+    /// `FugueError::InvalidParameters` (`InvalidProbability`) if `p` is not in
+    /// `[0, 1]`.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let t = StudentT::new(1.0, 0.0, 1.0).unwrap(); // the Cauchy distribution
+    /// assert!((t.quantile(0.75).unwrap() - 1.0).abs() < 1e-13);
+    /// // Ten fair coin flips: the median number of heads.
+    /// assert_eq!(Binomial::new(10, 0.5).unwrap().quantile(0.5).unwrap(), 5);
+    /// assert!(t.quantile(-0.1).is_err());
+    /// ```
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<T>;
+}
+
+/// `Ok(())` for a probability in `[0, 1]`, the error every `quantile`
+/// returns otherwise (`NaN` included).
+fn check_quantile_probability(who: &str, p: f64) -> crate::error::FugueResult<()> {
+    if (0.0..=1.0).contains(&p) {
+        return Ok(());
+    }
+    Err(crate::error::FugueError::invalid_parameters(
+        who,
+        "Quantile probability must be in [0, 1]",
+        crate::error::ErrorCode::InvalidProbability,
+    )
+    .with_context("p", format!("{}", p))
+    .with_context("expected", "[0.0, 1.0]"))
+}
+
+impl Cdf<f64> for Normal {
+    fn cdf(&self, x: &f64) -> f64 {
+        standard_normal_cdf((x - self.mu) / self.sigma)
+    }
+    fn survival(&self, x: &f64) -> f64 {
+        standard_normal_cdf(-(x - self.mu) / self.sigma)
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<f64> {
+        check_quantile_probability("Normal", p)?;
+        Ok(self.mu + self.sigma * standard_normal_quantile(p))
+    }
+}
+
+impl Cdf<f64> for Gamma {
+    fn cdf(&self, x: &f64) -> f64 {
+        if *x <= 0.0 {
+            return 0.0;
+        }
+        regularized_gamma_p(self.shape, self.rate * x)
+    }
+    fn survival(&self, x: &f64) -> f64 {
+        if *x <= 0.0 {
+            return 1.0;
+        }
+        regularized_gamma_q(self.shape, self.rate * x)
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<f64> {
+        check_quantile_probability("Gamma", p)?;
+        Ok(if p == 0.0 {
+            0.0
+        } else if p == 1.0 {
+            f64::INFINITY
+        } else {
+            inverse_gamma_p(self.shape, p, 1.0 - p) / self.rate
+        })
+    }
+}
+
+impl Cdf<f64> for Beta {
+    fn cdf(&self, x: &f64) -> f64 {
+        if *x <= 0.0 {
+            0.0
+        } else if *x >= 1.0 {
+            1.0
+        } else {
+            regularized_beta(self.alpha, self.beta, *x)
+        }
+    }
+    fn survival(&self, x: &f64) -> f64 {
+        if *x <= 0.0 {
+            1.0
+        } else if *x >= 1.0 {
+            0.0
+        } else {
+            regularized_beta_complement(self.alpha, self.beta, *x)
+        }
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<f64> {
+        check_quantile_probability("Beta", p)?;
+        Ok(if p == 0.0 {
+            0.0
+        } else if p == 1.0 {
+            1.0
+        } else {
+            inverse_beta(self.alpha, self.beta, p, 1.0 - p).0
+        })
+    }
+}
+
+impl StudentT {
+    /// `ln[(ν/2)·B(ν/2, ½)]`: the far tail of the standardized variable is
+    /// `P(T < −t) ≈ ½·xᴺ / ((ν/2)·B(ν/2, ½))` with `x = ν/t²` and `N = ν/2`.
+    fn ln_tail_constant(&self) -> f64 {
+        let half = 0.5 * self.df;
+        half.ln() + libm::lgamma(half) + libm::lgamma(0.5) - libm::lgamma(half + 0.5)
+    }
+
+    /// `(P(T ≤ z), P(T > z))` for the standardized variable.
+    ///
+    /// With `x = ν/(ν + z²)`, the tail beyond `|z|` is `½·I_x(ν/2, ½)` and the
+    /// rest is `½ + ½·I_{1−x}(½, ν/2)`. `x` and `1 − x` are each formed
+    /// without cancellation, so both a tail and a value near ½ are accurate.
+    fn standardized_tails(&self, z: f64) -> (f64, f64) {
+        if z.is_nan() {
+            return (f64::NAN, f64::NAN);
+        }
+        if z == 0.0 {
+            return (0.5, 0.5);
+        }
+        let (tail, body) = if z.is_infinite() {
+            (0.0, 1.0)
+        } else {
+            // r² = ν/z², so x = r²/(1 + r²) and 1 − x = 1/(1 + r²).
+            let r = self.df.sqrt() / z.abs();
+            if r < 1e-150 {
+                // x underflows; its leading term is exact to rounding here.
+                let tail = 0.5 * (self.df * r.ln() - self.ln_tail_constant()).exp();
+                (tail, 1.0 - tail)
+            } else {
+                let (x, y) = if r <= 1.0 {
+                    let r2 = r * r;
+                    (r2 / (1.0 + r2), 1.0 / (1.0 + r2))
+                } else {
+                    let s = z * z / self.df;
+                    (1.0 / (1.0 + s), s / (1.0 + s))
+                };
+                let (i, j) = beta_i_and_complement(0.5 * self.df, 0.5, x, y);
+                (0.5 * i, 0.5 + 0.5 * j)
+            }
+        };
+        if z > 0.0 {
+            (body, tail)
+        } else {
+            (tail, body)
+        }
+    }
+}
+
+impl Cdf<f64> for StudentT {
+    fn cdf(&self, x: &f64) -> f64 {
+        self.standardized_tails((x - self.loc) / self.scale).0
+    }
+    fn survival(&self, x: &f64) -> f64 {
+        self.standardized_tails((x - self.loc) / self.scale).1
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<f64> {
+        check_quantile_probability("StudentT", p)?;
+        if p == 0.5 {
+            return Ok(self.loc);
+        }
+        let (tail, sign) = if p < 0.5 { (p, -1.0) } else { (1.0 - p, 1.0) };
+        if tail == 0.0 {
+            return Ok(sign * f64::INFINITY);
+        }
+        // Solve ½·I_x(ν/2, ½) = tail for x = ν/(ν + t²); then t² = ν·(1 − x)/x.
+        let ln_x_far = (2.0 / self.df) * ((2.0 * tail).ln() + self.ln_tail_constant());
+        let t = if ln_x_far < -700.0 {
+            // x is below the smallest f64: the leading term of the tail is exact.
+            self.df.sqrt() * (-0.5 * ln_x_far).exp()
+        } else {
+            let (x, y) = inverse_beta(0.5 * self.df, 0.5, 2.0 * tail, 1.0 - 2.0 * tail);
+            self.df.sqrt() * (y / x).sqrt()
+        };
+        Ok(self.loc + self.scale * sign * t)
+    }
+}
+
+/// The smallest `k` in `0..=max` with `cdf(k) ≥ p`, for a non-decreasing
+/// `cdf`; `max` if none reaches `p`. Brackets the answer by doubling steps
+/// away from `guess`, then bisects.
+fn smallest_count_reaching(p: f64, guess: u64, max: u64, cdf: impl Fn(u64) -> f64) -> u64 {
+    let guess = guess.min(max);
+    let (mut lo, mut hi);
+    let mut step = 1u64;
+    if cdf(guess) >= p {
+        hi = guess;
+        loop {
+            if hi == 0 {
+                return 0;
+            }
+            let k = hi.saturating_sub(step);
+            if cdf(k) >= p {
+                hi = k;
+                step = step.saturating_mul(2);
+            } else {
+                lo = k + 1;
+                break;
+            }
+        }
+    } else {
+        if guess == max {
+            return max;
+        }
+        lo = guess + 1;
+        loop {
+            let k = lo.saturating_add(step - 1).min(max);
+            if cdf(k) >= p {
+                hi = k;
+                break;
+            }
+            if k == max {
+                return max;
+            }
+            lo = k + 1;
+            step = step.saturating_mul(2);
+        }
+    }
+    // cdf(lo − 1) < p ≤ cdf(hi).
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if cdf(mid) >= p {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
+}
+
+/// A first guess at a count quantile from the normal approximation.
+fn normal_count_guess(mean: f64, sd: f64, p: f64) -> u64 {
+    (mean + sd * standard_normal_quantile(p)).max(0.0) as u64
+}
+
+impl Cdf<u64> for Poisson {
+    /// `P(X ≤ k) = Q(k + 1, λ)`.
+    fn cdf(&self, x: &u64) -> f64 {
+        regularized_gamma_q(*x as f64 + 1.0, self.lambda)
+    }
+    /// `P(X > k) = P(k + 1, λ)`.
+    fn survival(&self, x: &u64) -> f64 {
+        regularized_gamma_p(*x as f64 + 1.0, self.lambda)
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<u64> {
+        check_quantile_probability("Poisson", p)?;
+        Ok(if p == 0.0 {
+            0
+        } else if p == 1.0 {
+            u64::MAX
+        } else {
+            let guess = normal_count_guess(self.lambda, self.lambda.sqrt(), p);
+            smallest_count_reaching(p, guess, u64::MAX, |k| self.cdf(&k))
+        })
+    }
+}
+
+impl Binomial {
+    /// `(P(X ≤ k), P(X > k))`, from `P(X > k) = I_p(k + 1, n − k)`.
+    fn tails(&self, k: u64) -> (f64, f64) {
+        if k >= self.n {
+            return (1.0, 0.0);
+        }
+        if self.p == 0.0 {
+            return (1.0, 0.0);
+        }
+        if self.p == 1.0 {
+            return (0.0, 1.0);
+        }
+        let (upper, lower) =
+            beta_i_and_complement(k as f64 + 1.0, (self.n - k) as f64, self.p, 1.0 - self.p);
+        (lower, upper)
+    }
+}
+
+impl Cdf<u64> for Binomial {
+    fn cdf(&self, x: &u64) -> f64 {
+        self.tails(*x).0
+    }
+    fn survival(&self, x: &u64) -> f64 {
+        self.tails(*x).1
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<u64> {
+        check_quantile_probability("Binomial", p)?;
+        // The support is {0, …, n}, or a single point when p is 0 or 1.
+        Ok(if self.p == 0.0 {
+            0
+        } else if self.p == 1.0 || p == 1.0 {
+            self.n
+        } else if p == 0.0 {
+            0
+        } else {
+            let n = self.n as f64;
+            let guess = normal_count_guess(n * self.p, (n * self.p * (1.0 - self.p)).sqrt(), p);
+            smallest_count_reaching(p, guess, self.n, |k| self.cdf(&k))
+        })
+    }
+}
+
+impl<T, D, M> Cdf<T> for WithMeta<D, M>
+where
+    D: Cdf<T> + Clone + 'static,
+    M: Clone + Send + Sync + 'static,
+{
+    fn cdf(&self, x: &T) -> f64 {
+        self.dist.cdf(x)
+    }
+    fn survival(&self, x: &T) -> f64 {
+        self.dist.survival(x)
+    }
+    fn quantile(&self, p: f64) -> crate::error::FugueResult<T> {
+        self.dist.quantile(p)
     }
 }
 
