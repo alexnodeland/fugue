@@ -4801,6 +4801,12 @@ mod tests {
             (2.0, 3.0)
         );
         assert_eq!(PoissonStats::from_counts(&[]).unwrap(), none);
+        assert_eq!((none.total(), none.exposure()), (0, 0.0));
+        // Plain counts have one unit of exposure each; given exposures add.
+        let plain = PoissonStats::from_counts(&[4, 1, 0]).unwrap();
+        assert_eq!((plain.total(), plain.exposure()), (5, 3.0));
+        let timed = PoissonStats::from_counts_with_exposure(&[4, 1], &[2.0, 0.5]).unwrap();
+        assert_eq!((timed.total(), timed.exposure()), (5, 2.5));
         // A zero count over zero exposure says nothing ...
         let silent = PoissonStats::from_counts_with_exposure(&[0, 3], &[0.0, 2.0]).unwrap();
         let spoken = PoissonStats::from_counts_with_exposure(&[3], &[2.0]).unwrap();
