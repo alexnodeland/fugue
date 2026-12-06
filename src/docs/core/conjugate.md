@@ -37,6 +37,8 @@ Dirichlet–categorical model with a sampled concentration.
 | [`normal_normal_log_marginal`], [`normal_normal_posterior`] | `ln p(x)` for Normal data, known `σ`, `Normal(μ₀, σ₀)` prior on the mean; `(μₙ, σₙ)` |
 | [`normal_inverse_gamma_log_marginal`], [`normal_inverse_gamma_posterior`] | `ln p(x)` for Normal data, mean and variance unknown; `(μₙ, κₙ, αₙ, βₙ)` |
 | [`gamma_poisson_log_marginal`], [`gamma_poisson_posterior`] | `ln p(x₁…x_n)` for Poisson counts with a `Gamma(a, b)` rate; `(a + Σx, b + n)` |
+| [`gamma_exponential_log_marginal`], [`gamma_exponential_posterior`] | `ln p(x₁…x_n)` for Exponential waiting times with a `Gamma(a, b)` rate; `(a + n, b + Σx)` |
+| [`NormalStats`], [`PoissonStats`] and the `*_from_stats` functions | the same marginals and posteriors from sufficient statistics, including Poisson counts over unequal exposures |
 | [`Dirichlet`], [`Multinomial`] | standalone `Distribution<Vec<f64>>` / `Distribution<Vec<u64>>` |
 | [`sample_dirichlet`] | a `Dir(α)` draw inside a model, from `K` Gamma sites |
 
@@ -106,6 +108,7 @@ out in closed form, and enter the result with [`factor`](crate::factor) (or
 | `xᵢ ~ Normal(μ, σ)`, `σ` known | `μ ~ Normal(μ₀, σ₀)` | `Normal(μ₀, √(σ₀² + σ²))` |
 | `xᵢ ~ Normal(μ, σ)` | `σ² ~ InverseGamma(α₀, β₀)`, `μ ~ Normal(μ₀, σ/√κ₀)` | Student-t, `2α₀` d.o.f., location `μ₀`, scale `√(β₀(κ₀ + 1)/(α₀κ₀))` |
 | `xᵢ ~ Poisson(λ)` | `λ ~ Gamma(a, b)` | negative binomial, size `a`, probability `b/(b + 1)` |
+| `xᵢ ~ Exponential(λ)` | `λ ~ Gamma(a, b)` | Lomax (Pareto type II), `a·bᵃ / (b + x)^(a + 1)` |
 
 The scale parameters follow the distribution types: `sigma0` and `sigma` are
 standard deviations as in [`Normal`](crate::Normal), `(alpha0, beta0)` are
@@ -130,7 +133,89 @@ assert!((both - chained).abs() < 1e-12);
 ```
 
 A value that is not finite has zero density (`-∞`) under the two Normal
-marginals; their posterior functions return an error for it instead.
+marginals, and so does a negative or non-finite waiting time under the
+Gamma–Exponential one; their posterior functions return an error for it
+instead.
+
+## From sufficient statistics
+
+Every marginal and posterior here depends on the data only through a few
+numbers. Code that already keeps those numbers (per mixture component in a
+collapsed sampler, per window of a stream, per node of a tree) can pass them
+instead of the observations:
+
+| Model | Statistics | Functions |
+| ----- | ---------- | --------- |
+| Beta–Bernoulli | `successes`, `failures` | [`beta_bernoulli_log_marginal`], [`beta_posterior`] |
+| Beta–binomial, one observation | `k`, `n` | [`beta_binomial_log_marginal`], [`beta_posterior`] |
+| Dirichlet–categorical | `counts` per category | [`dirichlet_categorical_log_marginal`], [`dirichlet_posterior`] |
+| Normal–Normal, known `σ` | [`NormalStats`]: `n`, `x̄`, `Σ(x − x̄)²` | [`normal_normal_log_marginal_from_stats`], [`normal_normal_posterior_from_stats`] |
+| Normal-Inverse-Gamma | [`NormalStats`] | [`normal_inverse_gamma_log_marginal_from_stats`], [`normal_inverse_gamma_posterior_from_stats`] |
+| Gamma–Poisson, with exposure | [`PoissonStats`]: `Σx`, `Σt`, `Σ(x·ln t − ln x!)` | [`gamma_poisson_log_marginal_from_stats`], [`gamma_poisson_posterior_from_stats`] |
+| Gamma–Exponential | `n`, `Σx` | [`gamma_exponential_log_marginal_from_stats`], [`gamma_exponential_posterior_from_stats`] |
+
+The Beta and Dirichlet functions have always taken counts, which are their
+sufficient statistics. For the others the `*_from_stats` function and the one
+that takes the observations evaluate one formula, so they agree to rounding:
+
+```rust
+# use fugue::*;
+let data = [4.1, 3.7, 5.2, 4.4];
+let stats = NormalStats::from_data(&data).unwrap();
+let a = normal_inverse_gamma_log_marginal_from_stats(0.0, 1.0, 2.0, 2.0, stats).unwrap();
+let b = normal_inverse_gamma_log_marginal(0.0, 1.0, 2.0, 2.0, &data).unwrap();
+assert!((a - b).abs() < 1e-12);
+
+// Statistics of two groups pool without the observations.
+let more = NormalStats::from_data(&[3.9, 4.8]).unwrap();
+let pooled = stats.merge(&more);
+assert_eq!(pooled.n(), 6);
+```
+
+[`NormalStats`] holds the spread about the mean rather than `Σx²`, because
+`Σx² − n·x̄²` cancels when the mean is large against the spread. Build it with
+[`NormalStats::from_data`] or, from a running mean and squared deviations,
+[`NormalStats::new`]; [`NormalStats::from_sums`] accepts the raw sums and
+documents what they cost.
+
+[`PoissonStats`] carries an **exposure**: observation `i` is a count over a
+duration, area or population `tᵢ`, with `xᵢ ~ Poisson(λ·tᵢ)`. Plain counts are
+the case `tᵢ = 1`.
+
+```rust
+# use fugue::*;
+// Faults found in batches of different sizes; λ is the rate per unit.
+let (faults, units) = ([2u64, 0, 5], [100.0, 40.0, 310.0]);
+let stats = PoissonStats::from_counts_with_exposure(&faults, &units).unwrap();
+let (shape, rate) = gamma_poisson_posterior_from_stats(1.0, 50.0, stats).unwrap();
+assert_eq!((shape, rate), (8.0, 500.0));
+let evidence = gamma_poisson_log_marginal_from_stats(1.0, 50.0, stats).unwrap();
+assert!(evidence.is_finite());
+```
+
+Several binomial observations `kᵢ` of `nᵢ` with one success probability have
+the statistics `Σk`, `Σ(n − k)` and `Σ ln C(nᵢ, kᵢ)`; their marginal is the
+sequence marginal plus the coefficients:
+
+```rust
+# use fugue::*;
+let trials = [(3u64, 10u64), (0, 4), (7, 7)];
+let successes: u64 = trials.iter().map(|&(k, _)| k).sum();
+let failures: u64 = trials.iter().map(|&(k, n)| n - k).sum();
+let coefficients: f64 = trials
+    .iter()
+    .map(|&(k, n)| ln_multinomial_coefficient(&[k, n - k]).unwrap())
+    .sum();
+let joint = beta_bernoulli_log_marginal(1.0, 1.0, successes, failures).unwrap() + coefficients;
+
+// The same number by the chain rule, one observation at a time.
+let (mut a, mut b, mut chained) = (1.0, 1.0, 0.0);
+for &(k, n) in &trials {
+    chained += beta_binomial_log_marginal(a, b, k, n).unwrap();
+    (a, b) = beta_posterior(a, b, k, n - k).unwrap();
+}
+assert!((joint - chained).abs() < 1e-12);
+```
 
 ## Inferring a concentration with `factor`
 
