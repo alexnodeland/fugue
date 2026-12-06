@@ -12,6 +12,28 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
 
 ### Added
 
+- **An opt-in check for a repeated observation address:
+  `run_with_unique_observations`, `CheckObservations` and
+  `ObservedAddresses`**, in a new `runtime::observe_check` module and
+  exported at the crate root. A sample address visited twice has always been
+  rejected, but observations leave no choice behind, so the built-in handlers
+  accept any number of them at one address and add their weights. That hides
+  a common mistake: a loop that forgets its index, `observe(addr!("y"), ...)`
+  for every data point, runs without complaint, and everything keyed on the
+  address then sees one site where there should be many.
+  `run_with_unique_observations(handler, model)` is `run` that returns
+  `Err` with `ErrorCode::AddressConflict` and the first repeated address,
+  the form the strict scorers already use for a repeated sample address.
+  `CheckObservations { inner, observed }` wraps any handler, counts the
+  observation addresses in an `ObservedAddresses` and forwards every site
+  unchanged, for when the trace and the full list of repeats
+  (`repeated()`, `visits(addr)`, `first_repeated()`, `check()`) are wanted.
+  Nothing existing changes behaviour: plain runs and every inference routine
+  still add repeated observations. Factors are not counted (an addressed
+  factor is a weight that is meant to add), and the wrapper forwards
+  `on_factor_at` with its address, so it nests with `RecordSites` and
+  `Delegate` in either order.
+
 - **Trace address renaming: `Trace::map_addresses` and `Trace::rename_prefix`.**
   `extract_prefix`, `truncate_prefix` and `graft_prefix` select, drop and
   replace choices but keep every address fixed, so a trace could not follow a

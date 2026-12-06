@@ -3,5 +3,6 @@ pub mod async_handler;
 pub mod delegate;
 pub mod handler;
 pub mod interpreters;
+pub mod observe_check;
 pub mod record;
 pub mod trace;

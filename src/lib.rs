@@ -49,6 +49,9 @@ pub use runtime::interpreters::{
     score_given_trace_reconciled, PriorHandler, ReconcileReport, ReplayHandler, SafeReplayHandler,
     SafeScoreGivenTrace, ScoreGivenTrace,
 };
+pub use runtime::observe_check::{
+    run_with_unique_observations, CheckObservations, ObservedAddresses,
+};
 pub use runtime::record::{run_recorded, RecordSites, SiteWeights};
 pub use runtime::trace::{Choice, ChoiceValue, Trace};
 

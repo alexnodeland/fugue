@@ -99,9 +99,14 @@ assert!((a + b - scored.log_likelihood).abs() < 1e-12);
   `log_factors` up to the rounding of summing in a different order (the trace
   adds in program order, the record by address). A custom inner handler that
   scales or drops weights is still recorded at the model's own log-density.
-- **Repeated addresses add up.** Observation and factor addresses are not
-  checked for uniqueness anywhere in the crate, so a site visited twice at one
-  address contributes the sum of both visits.
+- **Repeated addresses add up.** The built-in handlers do not check
+  observation and factor addresses for uniqueness, so a site visited twice at
+  one address contributes the sum of both visits. When a repeated observation
+  address would be a mistake, run the model through
+  [`run_with_unique_observations`](crate::runtime::observe_check::run_with_unique_observations)
+  (or wrap the handler in
+  [`CheckObservations`](crate::runtime::observe_check::CheckObservations)),
+  which reports it as an `AddressConflict` error.
 - **The trace is untouched.** `Trace` is a plain struct that callers build
   with a literal, so a per-site map could not be added to it without breaking
   them. The record lives beside the trace instead.
