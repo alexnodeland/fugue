@@ -209,6 +209,72 @@ pub trait Distribution<T>: Send + Sync {
     fn as_any(&self) -> Option<&dyn Any> {
         None
     }
+
+    /// The number of values in the distribution's support, when the support
+    /// is finite and the distribution can list it with
+    /// [`support_value`](Distribution::support_value); `None` otherwise.
+    ///
+    /// `Some(n)` promises that `support_value(i)` is `Some` for every
+    /// `i < n`, that those values are distinct, and that no other value has
+    /// positive probability. A listed value may still have probability zero
+    /// (a `Categorical` entry of `0.0`, a `Binomial` with `p = 1`). The count
+    /// saturates at `u64::MAX` for the two supports that are larger
+    /// (`Binomial` with `n = u64::MAX`, `DiscreteUniform` over all of `i64`).
+    ///
+    /// The default, `None`, is right for continuous distributions and for
+    /// unbounded counts such as [`Poisson`]. In this crate [`Bernoulli`],
+    /// [`Categorical`], [`Binomial`] and [`DiscreteUniform`] list their
+    /// supports, and [`WithMeta`] forwards to the distribution it wraps.
+    /// Exact enumeration
+    /// ([`enumerate_posterior`](crate::inference::enumerate::enumerate_posterior))
+    /// is built on these two methods, so a distribution of your own becomes
+    /// enumerable by implementing them.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// assert_eq!(Bernoulli::new(0.3).unwrap().support_size(), Some(2));
+    /// assert_eq!(Categorical::new(vec![0.2, 0.5, 0.3]).unwrap().support_size(), Some(3));
+    /// assert_eq!(Binomial::new(10, 0.5).unwrap().support_size(), Some(11));
+    /// assert_eq!(DiscreteUniform::new(-2, 2).unwrap().support_size(), Some(5));
+    /// // Unbounded and continuous supports cannot be listed.
+    /// assert_eq!(Poisson::new(3.0).unwrap().support_size(), None);
+    /// assert_eq!(Normal::new(0.0, 1.0).unwrap().support_size(), None);
+    /// ```
+    fn support_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// The `index`-th value of a finite support, for
+    /// `index < `[`support_size`](Distribution::support_size)`()`; `None` for
+    /// a larger index or when the support cannot be listed.
+    ///
+    /// The built-in distributions list their supports in increasing order
+    /// (`false` before `true`). Values are produced one at a time, so a
+    /// caller can walk a large support without holding it.
+    ///
+    /// ```rust
+    /// # use fugue::*;
+    /// let die = DiscreteUniform::new(1, 6).unwrap();
+    /// let faces: Vec<i64> = (0..die.support_size().unwrap())
+    ///     .map(|i| die.support_value(i).unwrap())
+    ///     .collect();
+    /// assert_eq!(faces, vec![1, 2, 3, 4, 5, 6]);
+    /// assert_eq!(die.support_value(6), None);
+    ///
+    /// let coin = Bernoulli::new(0.3).unwrap();
+    /// assert_eq!((coin.support_value(0), coin.support_value(1)), (Some(false), Some(true)));
+    ///
+    /// // The probabilities of a finite support sum to one.
+    /// let b = Binomial::new(4, 0.3).unwrap();
+    /// let total: f64 = (0..b.support_size().unwrap())
+    ///     .map(|i| b.log_prob(&b.support_value(i).unwrap()).exp())
+    ///     .sum();
+    /// assert!((total - 1.0).abs() < 1e-12);
+    /// ```
+    fn support_value(&self, index: u64) -> Option<T> {
+        let _ = index;
+        None
+    }
 }
 
 impl<'a, T> dyn Distribution<T> + 'a {
@@ -791,6 +857,16 @@ impl Distribution<bool> for Bernoulli {
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
+    fn support_size(&self) -> Option<u64> {
+        Some(2)
+    }
+    fn support_value(&self, index: u64) -> Option<bool> {
+        match index {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// A discrete distribution for choosing among multiple categories with specified probabilities.
@@ -965,6 +1041,14 @@ impl Distribution<usize> for Categorical {
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
+    }
+    fn support_size(&self) -> Option<u64> {
+        Some(self.probs.len() as u64)
+    }
+    fn support_value(&self, index: u64) -> Option<usize> {
+        usize::try_from(index)
+            .ok()
+            .filter(|&i| i < self.probs.len())
     }
 }
 
@@ -1357,6 +1441,13 @@ impl Distribution<u64> for Binomial {
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
+    }
+    fn support_size(&self) -> Option<u64> {
+        // {0, …, n}: n + 1 values, saturating for n = u64::MAX.
+        Some(self.n.saturating_add(1))
+    }
+    fn support_value(&self, index: u64) -> Option<u64> {
+        (index <= self.n).then_some(index)
     }
 }
 
@@ -2158,6 +2249,20 @@ impl Distribution<i64> for DiscreteUniform {
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
     }
+    fn support_size(&self) -> Option<u64> {
+        if self.high < self.low {
+            return Some(0);
+        }
+        // 2⁶⁴ values for the full i64 range: saturate.
+        Some(u64::try_from(self.count()).unwrap_or(u64::MAX))
+    }
+    fn support_value(&self, index: u64) -> Option<i64> {
+        if self.high < self.low {
+            return None;
+        }
+        let value = self.low as i128 + index as i128;
+        (value <= self.high as i128).then_some(value as i64)
+    }
 }
 
 // =============================================================================
@@ -2702,6 +2807,12 @@ where
     }
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
+    }
+    fn support_size(&self) -> Option<u64> {
+        self.dist.support_size()
+    }
+    fn support_value(&self, index: u64) -> Option<T> {
+        self.dist.support_value(index)
     }
 }
 
@@ -3694,6 +3805,17 @@ mod tests {
                 .code(),
             ErrorCode::InvalidRange
         );
+    }
+
+    // An invalid `DiscreteUniform` (`high < low`, which only a struct literal in
+    // this module can build) lists an empty support, rather than its negative
+    // `high − low + 1` wrapped to `u64::MAX` values.
+    #[test]
+    fn an_invalid_discrete_uniform_lists_an_empty_support() {
+        let invalid = DiscreteUniform { low: 5, high: 1 };
+        assert_eq!(invalid.support_size(), Some(0));
+        assert_eq!(invalid.support_value(0), None);
+        assert_eq!(invalid.support_value(u64::MAX), None);
     }
 
     // Re-verification (low): `DiscreteUniform` over the full i64 domain has a
