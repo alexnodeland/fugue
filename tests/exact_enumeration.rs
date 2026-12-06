@@ -9,6 +9,45 @@ fn close(got: f64, want: f64) -> bool {
     (got - want).abs() <= 1e-12 * want.abs().max(1.0)
 }
 
+/// A finite distribution on `i64` given by its values and their
+/// probabilities. `claimed` is the support size it reports: the length of
+/// `values` for a correct implementation, more for one that breaks the
+/// listing contract.
+#[derive(Clone)]
+struct Listed {
+    values: Vec<(i64, f64)>,
+    claimed: u64,
+}
+
+impl Listed {
+    fn new(values: Vec<(i64, f64)>) -> Self {
+        let claimed = values.len() as u64;
+        Listed { values, claimed }
+    }
+}
+
+impl Distribution<i64> for Listed {
+    fn sample(&self, _rng: &mut dyn rand::RngCore) -> i64 {
+        unreachable!("enumeration never samples a site")
+    }
+    fn log_prob(&self, x: &i64) -> f64 {
+        self.values
+            .iter()
+            .find(|(value, _)| value == x)
+            .map_or(f64::NEG_INFINITY, |(_, p)| p.ln())
+    }
+    fn clone_box(&self) -> Box<dyn Distribution<i64>> {
+        Box::new(self.clone())
+    }
+    fn support_size(&self) -> Option<u64> {
+        Some(self.claimed)
+    }
+    fn support_value(&self, index: u64) -> Option<i64> {
+        let index = usize::try_from(index).ok()?;
+        self.values.get(index).map(|(value, _)| *value)
+    }
+}
+
 // --- hand-computed posteriors -----------------------------------------------------
 
 #[test]
@@ -194,6 +233,52 @@ fn factors_and_continuous_observations_weigh_assignments() {
 }
 
 #[test]
+fn observed_categories_and_signed_counts_weigh_assignments() {
+    // Which bag a marble came from, given its colour (an observed usize).
+    // P(second bag | colour 2) = 0.3·0.6 / (0.3·0.6 + 0.7·0.1) = 0.72.
+    let bags = || {
+        sample(addr!("second"), Bernoulli::new(0.3).unwrap()).bind(|second| {
+            let colours = if second {
+                vec![0.1, 0.3, 0.6]
+            } else {
+                vec![0.7, 0.2, 0.1]
+            };
+            observe(addr!("colour"), Categorical::new(colours).unwrap(), 2usize)
+                .map(move |_| second)
+        })
+    };
+    let exact = enumerate_posterior(bags, 10).unwrap();
+    assert!(close(exact.log_evidence(), 0.25f64.ln()));
+    assert!(close(exact.probability_that(|&second| second), 0.72));
+
+    // Which die was rolled, a d4 or a d6, given two rolls (observed i64s).
+    // P(d6 | 3, 4) = ½·(1/6)² / (½·(1/6)² + ½·(1/4)²) = 4/13.
+    let dice = |rolls: [i64; 2]| {
+        move || {
+            sample(addr!("d6"), Bernoulli::new(0.5).unwrap()).bind(move |d6| {
+                let die = DiscreteUniform::new(1, if d6 { 6 } else { 4 }).unwrap();
+                observe(addr!("roll", 0), die, rolls[0])
+                    .bind(move |_| observe(addr!("roll", 1), die, rolls[1]))
+                    .map(move |_| d6)
+            })
+        }
+    };
+    let exact = enumerate_posterior(dice([3, 4]), 10).unwrap();
+    let evidence: f64 = 0.5 / 36.0 + 0.5 / 16.0;
+    assert!(close(exact.log_evidence(), evidence.ln()));
+    assert!(close(exact.probability_that(|&d6| d6), 4.0 / 13.0));
+    assert!(close(
+        exact.assignments()[1].trace().log_likelihood,
+        2.0 * (1.0f64 / 6.0).ln()
+    ));
+    // A 5 is off the d4's support: only the d6 is left.
+    let exact = enumerate_posterior(dice([3, 5]), 10).unwrap();
+    assert_eq!(exact.len(), 1);
+    assert!(close(exact.posterior()[&true], 1.0));
+    assert!(close(exact.log_evidence(), (0.5f64 / 36.0).ln()));
+}
+
+#[test]
 fn branching_models_enumerate_each_path() {
     // The second site exists only on one branch, with a support that
     // depends on the first.
@@ -266,6 +351,40 @@ fn zero_probability_values_are_skipped_and_never_run() {
     let exact = enumerate_posterior(pruned, 10).unwrap();
     assert_eq!(exact.len(), 1);
     assert!(close(exact.log_evidence(), 0.5f64.ln()));
+}
+
+#[test]
+fn a_site_with_no_value_of_positive_probability_drops_its_branch() {
+    // On heads the model reaches a site with an empty support, or one whose
+    // listed values all have probability zero: that branch has weight zero,
+    // and the posterior is all on tails.
+    for dead_end in [Listed::new(vec![]), Listed::new(vec![(1, 0.0), (2, 0.0)])] {
+        let model = {
+            let dead_end = dead_end.clone();
+            move || {
+                let dead_end = dead_end.clone();
+                sample(addr!("coin"), Bernoulli::new(0.4).unwrap()).bind(move |heads| {
+                    if heads {
+                        sample(addr!("value"), dead_end)
+                    } else {
+                        pure(0)
+                    }
+                })
+            }
+        };
+        let exact = enumerate_posterior(model, 10).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert!(close(exact.posterior()[&0], 1.0));
+        assert!(close(exact.log_evidence(), 0.6f64.ln()));
+        assert_eq!(exact.assignments()[0].trace().choices.len(), 1);
+
+        // Reached on every path, it leaves nothing to normalize.
+        let always = move || sample(addr!("value"), dead_end.clone());
+        assert_eq!(
+            enumerate_posterior(always, 10).unwrap_err(),
+            EnumerationError::ZeroEvidence
+        );
+    }
 }
 
 #[test]
@@ -360,6 +479,33 @@ fn continuous_and_unbounded_sites_are_refused_with_their_address() {
 }
 
 #[test]
+fn a_distribution_that_lists_fewer_values_than_it_claims_is_refused() {
+    // It promises three values and lists two: its support is not listed, so
+    // the site is refused rather than enumerated short.
+    let broken = || {
+        sample(
+            addr!("site"),
+            Listed {
+                values: vec![(1, 0.5), (2, 0.5)],
+                claimed: 3,
+            },
+        )
+    };
+    assert_eq!(
+        enumerate_posterior(broken, 10).unwrap_err(),
+        EnumerationError::InfiniteSupport {
+            address: addr!("site")
+        }
+    );
+    // The same values, listed honestly, enumerate.
+    let honest = || sample(addr!("site"), Listed::new(vec![(1, 0.5), (2, 0.5)]));
+    assert!(close(
+        enumerate_posterior(honest, 10).unwrap().posterior()[&2],
+        0.5
+    ));
+}
+
+#[test]
 fn the_number_of_assignments_is_capped() {
     // Ten fair coins: 1024 assignments.
     fn coins(i: usize, heads: u32) -> Model<u32> {
@@ -375,10 +521,9 @@ fn the_number_of_assignments_is_capped() {
     // Binomial(10, ½): P(5 heads) = 252/1024.
     assert!(close(exact.posterior()[&5], 252.0 / 1024.0));
 
-    assert_eq!(
-        enumerate_posterior(|| coins(0, 0), 1023).unwrap_err(),
-        EnumerationError::TooManyAssignments { limit: 1023 }
-    );
+    let error = enumerate_posterior(|| coins(0, 0), 1023).unwrap_err();
+    assert_eq!(error, EnumerationError::TooManyAssignments { limit: 1023 });
+    assert!(error.to_string().contains("more than 1023 assignments"));
     assert_eq!(
         enumerate_posterior(|| coins(0, 0), 0).unwrap_err(),
         EnumerationError::TooManyAssignments { limit: 0 }
@@ -412,10 +557,9 @@ fn zero_and_infinite_evidence_are_errors() {
         sample(addr!("a"), Bernoulli::new(0.5).unwrap())
             .bind(|a| factor(f64::NEG_INFINITY).map(move |_| a))
     };
-    assert_eq!(
-        enumerate_posterior(impossible, 10).unwrap_err(),
-        EnumerationError::ZeroEvidence
-    );
+    let error = enumerate_posterior(impossible, 10).unwrap_err();
+    assert_eq!(error, EnumerationError::ZeroEvidence);
+    assert!(error.to_string().contains("the evidence is zero"));
 
     // A NaN weight is an invalid term and counts as zero.
     let invalid = || {
@@ -430,10 +574,9 @@ fn zero_and_infinite_evidence_are_errors() {
         sample(addr!("a"), Bernoulli::new(0.5).unwrap())
             .bind(|a| factor(f64::INFINITY).map(move |_| a))
     };
-    assert_eq!(
-        enumerate_posterior(infinite, 10).unwrap_err(),
-        EnumerationError::InfiniteWeight
-    );
+    let error = enumerate_posterior(infinite, 10).unwrap_err();
+    assert_eq!(error, EnumerationError::InfiniteWeight);
+    assert!(error.to_string().contains("infinite weight"));
 }
 
 #[test]
@@ -442,12 +585,14 @@ fn a_reused_sample_address_is_an_error() {
         sample(addr!("x"), Bernoulli::new(0.5).unwrap())
             .bind(|a| sample(addr!("x"), Bernoulli::new(0.5).unwrap()).map(move |b| (a, b)))
     };
+    let error = enumerate_posterior(model, 10).unwrap_err();
     assert_eq!(
-        enumerate_posterior(model, 10).unwrap_err(),
+        error,
         EnumerationError::DuplicateAddress {
             address: addr!("x")
         }
     );
+    assert!(error.to_string().contains("`x` is used twice"));
 }
 
 #[test]
@@ -460,16 +605,63 @@ fn a_model_that_changes_between_runs_is_reported() {
         sample(addr!("first", run.min(1)), Bernoulli::new(0.5).unwrap())
             .bind(|a| sample(addr!("second"), Bernoulli::new(0.5).unwrap()).map(move |b| (a, b)))
     };
-    match enumerate_posterior(model, 10) {
-        Err(EnumerationError::NotDeterministic { expected, found }) => {
-            assert_eq!(expected, addr!("first", 0));
-            assert_eq!(found, Some(addr!("first", 1)));
+    let error = enumerate_posterior(model, 10).unwrap_err();
+    assert_eq!(
+        error,
+        EnumerationError::NotDeterministic {
+            expected: addr!("first", 0),
+            found: Some(addr!("first", 1)),
+        }
+    );
+    let message = error.to_string();
+    assert!(message.contains(&format!("expected sample site `{}`", addr!("first", 0))));
+    assert!(message.contains(&format!("reached `{}`", addr!("first", 1))));
+
+    // The first run lists three values for the site; later runs list one, so
+    // the second run cannot replay the value its path records.
+    let calls = AtomicUsize::new(0);
+    let shrinking = || {
+        let probs = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            vec![0.2, 0.3, 0.5]
+        } else {
+            vec![1.0]
+        };
+        sample(addr!("z"), Categorical::new(probs).unwrap())
+    };
+    match enumerate_posterior(shrinking, 10) {
+        Err(EnumerationError::NotDeterministic { expected, .. }) => {
+            assert_eq!(expected, addr!("z"));
         }
         other => panic!(
             "expected NotDeterministic, got {:?}",
             other.map(|e| e.len())
         ),
     }
+
+    // Later runs end after the first site, before the second one the path
+    // records.
+    let calls = AtomicUsize::new(0);
+    let shortening = || {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        sample(addr!("a"), Bernoulli::new(0.5).unwrap()).bind(move |a| {
+            if first {
+                sample(addr!("b"), Bernoulli::new(0.5).unwrap()).map(move |b| a && b)
+            } else {
+                pure(a)
+            }
+        })
+    };
+    let error = enumerate_posterior(shortening, 10).unwrap_err();
+    assert_eq!(
+        error,
+        EnumerationError::NotDeterministic {
+            expected: addr!("b"),
+            found: None,
+        }
+    );
+    assert!(error
+        .to_string()
+        .contains("expected sample site `b`, but the run ended"));
 }
 
 // --- listing a support -------------------------------------------------------------------

@@ -3807,6 +3807,17 @@ mod tests {
         );
     }
 
+    // An invalid `DiscreteUniform` (`high < low`, which only a struct literal in
+    // this module can build) lists an empty support, rather than its negative
+    // `high − low + 1` wrapped to `u64::MAX` values.
+    #[test]
+    fn an_invalid_discrete_uniform_lists_an_empty_support() {
+        let invalid = DiscreteUniform { low: 5, high: 1 };
+        assert_eq!(invalid.support_size(), Some(0));
+        assert_eq!(invalid.support_value(0), None);
+        assert_eq!(invalid.support_value(u64::MAX), None);
+    }
+
     // Re-verification (low): `DiscreteUniform` over the full i64 domain has a
     // support of 2^64 points. The pre-fix `len()` computed the count as
     // `(high - low + 1) as u64`, which truncates 2^64 to 0 — so `sample()`
