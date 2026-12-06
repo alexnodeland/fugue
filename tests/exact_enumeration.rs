@@ -233,6 +233,44 @@ fn factors_and_continuous_observations_weigh_assignments() {
 }
 
 #[test]
+fn an_addressed_factor_is_scored_as_a_factor() {
+    // The same soft constraint, once anonymous and once with an address.
+    let weights = [-0.3, -1.2, -2.0];
+    let plain = move || {
+        sample(addr!("k"), Categorical::uniform(3).unwrap())
+            .bind(move |k| factor(weights[k]).map(move |_| k))
+    };
+    let addressed = move || {
+        sample(addr!("k"), Categorical::uniform(3).unwrap())
+            .bind(move |k| factor_at(addr!("constraint"), weights[k]).map(move |_| k))
+    };
+    let want = enumerate_posterior(plain, 10).unwrap();
+    let got = enumerate_posterior(addressed, 10).unwrap();
+    assert_eq!(got.log_evidence(), want.log_evidence());
+    assert_eq!(got.posterior(), want.posterior());
+    // The weight is filed under the trace's factors, as `run` files it, and
+    // not under its likelihood.
+    for (a, w) in got.assignments().iter().zip(want.assignments()) {
+        assert_eq!(a.trace().log_factors, weights[*a.value()]);
+        assert_eq!(a.trace().log_likelihood, 0.0);
+        assert_eq!(a.trace().log_factors, w.trace().log_factors);
+        assert_eq!(a.log_weight(), w.log_weight());
+    }
+
+    // An addressed factor of weight zero drops its branch.
+    let gated = || {
+        sample(addr!("coin"), Bernoulli::new(0.5).unwrap()).bind(|heads| {
+            let logw = if heads { 0.0 } else { f64::NEG_INFINITY };
+            factor_at(addr!("gate"), logw).map(move |_| heads)
+        })
+    };
+    let exact = enumerate_posterior(gated, 10).unwrap();
+    assert_eq!(exact.len(), 1);
+    assert!(*exact.assignments()[0].value());
+    assert!(close(exact.log_evidence(), 0.5f64.ln()));
+}
+
+#[test]
 fn observed_categories_and_signed_counts_weigh_assignments() {
     // Which bag a marble came from, given its colour (an observed usize).
     // P(second bag | colour 2) = 0.3·0.6 / (0.3·0.6 + 0.7·0.1) = 0.72.

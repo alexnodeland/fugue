@@ -211,7 +211,8 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
   `max_assignments` runs (or one site listing more values than that) is
   `TooManyAssignments`, and zero evidence, an infinite weight, a reused
   sample address and a model that changes between runs each have their own
-  variant.
+  variant. A `factor_at` weight is filed under the trace's `log_factors`, as
+  `run` files it.
 - **A distribution can list a finite support:
   `Distribution::support_size` and `Distribution::support_value`**, two
   methods with defaults (`None`), so existing implementations of

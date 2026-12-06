@@ -59,7 +59,7 @@ use std::collections::BTreeMap;
 
 use crate::core::address::Address;
 use crate::core::distribution::Distribution;
-use crate::core::model::Model;
+use crate::core::model::{AddressedFactor, Model};
 use crate::core::numerical::log_sum_exp;
 use crate::runtime::trace::{Choice, ChoiceValue, Trace};
 
@@ -557,7 +557,20 @@ fn run_once<A>(
                 sample_site!(addr, dist, k, ChoiceValue::Usize)
             }
             Model::SampleI64 { addr, dist, k } => sample_site!(addr, dist, k, ChoiceValue::I64),
-            Model::ObserveF64 { dist, value, k, .. } => observe_site!(dist, value, k),
+            Model::ObserveF64 { dist, value, k, .. } => {
+                // As in `run`: `factor_at` stores an addressed factor as an
+                // f64 observation of an `AddressedFactor`; score it as a
+                // factor.
+                match AddressedFactor::weight_of(&*dist) {
+                    Some(logw) => {
+                        if !Run::weigh(&mut run.trace.log_factors, logw) {
+                            return Ok(None);
+                        }
+                        k(())
+                    }
+                    None => observe_site!(dist, value, k),
+                }
+            }
             Model::ObserveBool { dist, value, k, .. } => observe_site!(dist, value, k),
             Model::ObserveU64 { dist, value, k, .. } => observe_site!(dist, value, k),
             Model::ObserveUsize { dist, value, k, .. } => observe_site!(dist, value, k),
