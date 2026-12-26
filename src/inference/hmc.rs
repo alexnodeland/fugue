@@ -94,6 +94,7 @@
 
 use crate::core::address::Address;
 use crate::core::model::Model;
+use crate::error::{ErrorCode, ErrorContext, FugueError, FugueResult};
 use crate::runtime::handler::run;
 use crate::runtime::interpreters::{PriorHandler, ScoreGivenTrace};
 use crate::runtime::trace::{ChoiceValue, Trace};
@@ -259,73 +260,115 @@ fn trace_with_positions(base: &Trace, sites: &[Address], q: &[f64]) -> Trace {
     t
 }
 
-/// Evaluate the unnormalized log-joint `log π(q)` by scoring the model against a
-/// trace whose continuous sites are set to `q`. One model execution.
-fn log_joint_at<A>(
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
-    q: &[f64],
-) -> f64 {
-    let candidate = trace_with_positions(base, sites, q);
-    let (_a, scored) = run(
-        ScoreGivenTrace {
-            base: candidate,
-            trace: Trace::default(),
-        },
-        model_fn(),
-    );
-    scored.total_log_weight()
+/// What the kernel moves over: a log-density, a force, and what a state is besides its position.
+trait Target {
+    /// What the caller keeps of a state.
+    type State;
+    fn log_density(&self, q: &[f64]) -> f64;
+    /// The force at `q`, and whether it is finite in every coordinate. Where it is not, the trajectory has
+    /// left the support and is divergent.
+    fn force(&self, q: &[f64]) -> (Vec<f64>, bool);
+    /// The state at `q`, with its log-density.
+    fn state(&self, q: &[f64]) -> (Self::State, f64);
 }
 
-/// Score the model at `q` and also return the model result and the freshly
-/// scored trace (used to materialize an accepted state). One model execution.
-fn score_full<A>(
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
-    q: &[f64],
-) -> (A, Trace, f64) {
-    let candidate = trace_with_positions(base, sites, q);
-    let (a, scored) = run(
-        ScoreGivenTrace {
-            base: candidate,
-            trace: Trace::default(),
-        },
-        model_fn(),
-    );
-    let lw = scored.total_log_weight();
-    (a, scored, lw)
+/// A density that the caller can evaluate, with its gradient.
+///
+/// For [`HmcDensitySession`] and [`hmc_density_chain`]: a density written by
+/// hand, or one that a compiler has made of a model whose data it has already
+/// reduced to counts. One evaluation of [`gradient`](LogDensity::gradient)
+/// takes the place of the `2·d` model executions that [`hmc_chain`] needs.
+///
+/// The sampler is exact for `log_density` whatever `gradient` returns, as long
+/// as it returns the same for the same position: a wrong gradient costs
+/// accepted proposals and not correctness (see the [module docs](self)).
+pub trait LogDensity {
+    /// The number of coordinates.
+    fn dim(&self) -> usize;
+
+    /// The log-density at `q`, up to a constant. Negative infinity (or NaN)
+    /// where the density is zero.
+    fn log_density(&self, q: &[f64]) -> f64;
+
+    /// Write the gradient of the log-density at `q` to `out`, which has
+    /// [`dim`](LogDensity::dim) places. Outside the support write anything
+    /// that is not finite.
+    fn gradient(&self, q: &[f64], out: &mut [f64]);
 }
 
-/// Central finite-difference force `∇ log π(q)`. Costs `2·d` model executions.
-/// Returns `(gradient, all_finite)`; a non-finite component signals the
-/// trajectory has left the support (bounded-site boundary) and is divergent.
-fn grad_log_joint<A>(
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
-    q: &[f64],
-    h: f64,
-) -> (Vec<f64>, bool) {
-    let d = q.len();
-    let mut g = vec![0.0; d];
-    let mut ok = true;
-    let mut qq = q.to_vec();
-    for i in 0..d {
-        let orig = qq[i];
-        qq[i] = orig + h;
-        let lp = log_joint_at(model_fn, base, sites, &qq);
-        qq[i] = orig - h;
-        let lm = log_joint_at(model_fn, base, sites, &qq);
-        qq[i] = orig;
-        let gi = (lp - lm) / (2.0 * h);
-        if !gi.is_finite() {
-            ok = false;
-        }
-        g[i] = gi;
+struct OfDensity<'a, D>(&'a D);
+
+impl<D: LogDensity> Target for OfDensity<'_, D> {
+    type State = ();
+
+    fn log_density(&self, q: &[f64]) -> f64 {
+        self.0.log_density(q)
     }
-    (g, ok)
+
+    fn force(&self, q: &[f64]) -> (Vec<f64>, bool) {
+        let mut g = vec![0.0; q.len()];
+        self.0.gradient(q, &mut g);
+        let ok = g.iter().all(|x| x.is_finite());
+        (g, ok)
+    }
+
+    fn state(&self, q: &[f64]) -> ((), f64) {
+        ((), self.0.log_density(q))
+    }
+}
+
+/// A model with everything but its continuous sites held at `base`, and a force by finite differences of
+/// width `h`.
+struct OfModel<'a, F> {
+    model_fn: &'a F,
+    base: &'a Trace,
+    sites: &'a [Address],
+    h: f64,
+}
+
+impl<A, F: Fn() -> Model<A>> Target for OfModel<'_, F> {
+    type State = (A, Trace);
+
+    /// One model execution.
+    fn log_density(&self, q: &[f64]) -> f64 {
+        self.state(q).1
+    }
+
+    /// Central finite-difference force `∇ log π(q)`. Costs `2·d` model executions.
+    fn force(&self, q: &[f64]) -> (Vec<f64>, bool) {
+        let d = q.len();
+        let mut g = vec![0.0; d];
+        let mut ok = true;
+        let mut qq = q.to_vec();
+        for i in 0..d {
+            let orig = qq[i];
+            qq[i] = orig + self.h;
+            let lp = self.log_density(&qq);
+            qq[i] = orig - self.h;
+            let lm = self.log_density(&qq);
+            qq[i] = orig;
+            let gi = (lp - lm) / (2.0 * self.h);
+            if !gi.is_finite() {
+                ok = false;
+            }
+            g[i] = gi;
+        }
+        (g, ok)
+    }
+
+    /// The model result and the freshly scored trace. One model execution.
+    fn state(&self, q: &[f64]) -> ((A, Trace), f64) {
+        let candidate = trace_with_positions(self.base, self.sites, q);
+        let (a, scored) = run(
+            ScoreGivenTrace {
+                base: candidate,
+                trace: Trace::default(),
+            },
+            (self.model_fn)(),
+        );
+        let lw = scored.total_log_weight();
+        ((a, scored), lw)
+    }
 }
 
 /// One recorded point of a leapfrog trajectory: the position `q` over the
@@ -348,17 +391,13 @@ pub struct LeapfrogPoint {
 /// costs `L + 1` gradient evaluations. Returns the endpoint `(q, p)` and a
 /// `divergent` flag set when a force evaluation is non-finite (support left).
 /// With `record` attached, each integration point (including the start) is
-/// pushed with its Hamiltonian — one extra model execution per point.
-#[allow(clippy::too_many_arguments)]
-fn leapfrog<A>(
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
+/// pushed with its Hamiltonian — one extra evaluation of the density per point.
+fn leapfrog(
+    target: &impl Target,
     q0: &[f64],
     p0: &[f64],
     eps: f64,
     l: usize,
-    h: f64,
     m_inv: &[f64],
     mut record: Option<&mut Vec<LeapfrogPoint>>,
 ) -> (Vec<f64>, Vec<f64>, bool) {
@@ -366,11 +405,11 @@ fn leapfrog<A>(
     let mut q = q0.to_vec();
     let mut p = p0.to_vec();
 
-    // Hamiltonian at the current (q, p); one extra model execution, so only
-    // evaluated when a recorder is attached.
+    // Hamiltonian at the current (q, p); one extra evaluation, so only
+    // done when a recorder is attached.
     let record_point = |q: &[f64], p: &[f64], out: &mut Vec<LeapfrogPoint>| {
         let k = 0.5 * (0..d).map(|i| p[i] * p[i] * m_inv[i]).sum::<f64>();
-        let lj = log_joint_at(model_fn, base, sites, q);
+        let lj = target.log_density(q);
         out.push(LeapfrogPoint {
             q: q.to_vec(),
             h: -lj + k,
@@ -380,7 +419,7 @@ fn leapfrog<A>(
         record_point(&q, &p, out);
     }
 
-    let (mut grad, ok) = grad_log_joint(model_fn, base, sites, &q, h);
+    let (mut grad, ok) = target.force(&q);
     if !ok {
         return (q, p, true);
     }
@@ -391,7 +430,7 @@ fn leapfrog<A>(
         for i in 0..d {
             q[i] += eps * m_inv[i] * p[i];
         }
-        let (g2, ok2) = grad_log_joint(model_fn, base, sites, &q, h);
+        let (g2, ok2) = target.force(&q);
         grad = g2;
         if !ok2 {
             return (q, p, true);
@@ -407,29 +446,26 @@ fn leapfrog<A>(
 }
 
 /// One HMC transition. Returns
-/// `(accepted, q_next, endpoint_if_accepted, acceptance_probability, divergent)`.
+/// `(q_next, state_if_accepted, acceptance_probability, divergent)`.
 ///
-/// `endpoint_if_accepted` carries the model result, freshly-scored trace, and
-/// log-joint of the accepted state. `divergent` is set when the trajectory
-/// left the support (non-finite force) or landed on a non-finite log-joint;
-/// a divergent proposal is always rejected with acceptance probability 0.
-type TransitionOut<A> = (bool, Vec<f64>, Option<(A, Trace, f64)>, f64, bool);
+/// `state_if_accepted` carries the accepted state and its log-density.
+/// `divergent` is set when the trajectory left the support (non-finite force)
+/// or landed on a non-finite log-density; a divergent proposal is always
+/// rejected with acceptance probability 0.
+type TransitionOut<S> = (Vec<f64>, Option<(S, f64)>, f64, bool);
 
 #[allow(clippy::too_many_arguments)]
-fn hmc_transition<A: Clone, R: Rng>(
+fn hmc_transition<T: Target, R: Rng>(
     rng: &mut R,
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
+    target: &T,
     q_cur: &[f64],
     lj_cur: f64,
     eps: f64,
     l: usize,
-    h: f64,
     m_inv: &[f64],
     mass_sqrt: &[f64],
     record: Option<&mut Vec<LeapfrogPoint>>,
-) -> TransitionOut<A> {
+) -> TransitionOut<T::State> {
     let d = q_cur.len();
 
     // Refresh momentum p ~ N(0, M), std_i = sqrt(mass_i) = mass_sqrt[i].
@@ -442,15 +478,14 @@ fn hmc_transition<A: Clone, R: Rng>(
     let k0 = 0.5 * (0..d).map(|i| p0[i] * p0[i] * m_inv[i]).sum::<f64>();
     let h0 = -lj_cur + k0;
 
-    let (q_new, p_new, divergent) =
-        leapfrog(model_fn, base, sites, q_cur, &p0, eps, l, h, m_inv, record);
+    let (q_new, p_new, divergent) = leapfrog(target, q_cur, &p0, eps, l, m_inv, record);
     if divergent {
-        return (false, q_cur.to_vec(), None, 0.0, true);
+        return (q_cur.to_vec(), None, 0.0, true);
     }
 
-    let (a_new, t_new, lj_new) = score_full(model_fn, base, sites, &q_new);
+    let (state, lj_new) = target.state(&q_new);
     if !lj_new.is_finite() {
-        return (false, q_cur.to_vec(), None, 0.0, true);
+        return (q_cur.to_vec(), None, 0.0, true);
     }
 
     let k_new = 0.5 * (0..d).map(|i| p_new[i] * p_new[i] * m_inv[i]).sum::<f64>();
@@ -460,30 +495,20 @@ fn hmc_transition<A: Clone, R: Rng>(
     let accept_prob = (h0 - h_new).exp().min(1.0);
     let accept = rng.gen::<f64>() < accept_prob;
     if accept {
-        (
-            true,
-            q_new,
-            Some((a_new, t_new, lj_new)),
-            accept_prob,
-            false,
-        )
+        (q_new, Some((state, lj_new)), accept_prob, false)
     } else {
-        (false, q_cur.to_vec(), None, accept_prob, false)
+        (q_cur.to_vec(), None, accept_prob, false)
     }
 }
 
 /// Hoffman & Gelman (2014) Algorithm 4: find a reasonable initial step size by
 /// doubling/halving `eps` until a single leapfrog step crosses an acceptance
 /// probability of 0.5. Uses one freshly-sampled momentum.
-#[allow(clippy::too_many_arguments)]
-fn find_reasonable_epsilon<A, R: Rng>(
+fn find_reasonable_epsilon<R: Rng>(
     rng: &mut R,
-    model_fn: &impl Fn() -> Model<A>,
-    base: &Trace,
-    sites: &[Address],
+    target: &impl Target,
     q: &[f64],
     lj_q: f64,
-    h: f64,
     m_inv: &[f64],
     mass_sqrt: &[f64],
 ) -> f64 {
@@ -498,11 +523,11 @@ fn find_reasonable_epsilon<A, R: Rng>(
     let h0 = -lj_q + k0;
 
     let log_ratio_at = |eps: f64| -> f64 {
-        let (q1, p1, divergent) = leapfrog(model_fn, base, sites, q, &p0, eps, 1, h, m_inv, None);
+        let (q1, p1, divergent) = leapfrog(target, q, &p0, eps, 1, m_inv, None);
         if divergent {
             return f64::NEG_INFINITY;
         }
-        let lj1 = log_joint_at(model_fn, base, sites, &q1);
+        let lj1 = target.log_density(&q1);
         if !lj1.is_finite() {
             return f64::NEG_INFINITY;
         }
@@ -532,6 +557,174 @@ fn find_reasonable_epsilon<A, R: Rng>(
         }
     }
     eps.clamp(1e-6, 1e3)
+}
+
+/// The state of a chain that is the same for every target: position, step size and mass, with their
+/// adaptation.
+struct Kernel {
+    q: Vec<f64>,
+    lj_cur: f64,
+    eps: f64,
+    frozen_eps: Option<f64>,
+    da: DualAveraging,
+    m_inv: Vec<f64>,
+    mass_sqrt: Vec<f64>,
+    welford: Welford,
+    mass_adapt_at: Option<usize>,
+    n_warmup: usize,
+    iter: usize,
+    l: usize,
+    target_accept: f64,
+}
+
+impl Kernel {
+    fn new<R: Rng>(
+        rng: &mut R,
+        target: &impl Target,
+        q: Vec<f64>,
+        lj_cur: f64,
+        n_warmup: usize,
+        config: &HMCConfig,
+    ) -> Self {
+        let d = q.len();
+        let m_inv = vec![1.0; d];
+        let mass_sqrt = vec![1.0; d];
+        // With no coordinates there is nothing to tune.
+        let eps0 = if d == 0 {
+            1.0
+        } else {
+            match config.init_step_size {
+                Some(e) => e,
+                None => find_reasonable_epsilon(rng, target, &q, lj_cur, &m_inv, &mass_sqrt),
+            }
+        };
+        let mass_adapt_at = if config.adapt_mass && n_warmup >= 4 {
+            Some(n_warmup / 2)
+        } else {
+            None
+        };
+        Kernel {
+            q,
+            lj_cur,
+            eps: eps0,
+            frozen_eps: None,
+            da: DualAveraging::new(eps0, config.target_accept),
+            m_inv,
+            mass_sqrt,
+            welford: Welford::new(d),
+            mass_adapt_at,
+            n_warmup,
+            iter: 0,
+            l: config.n_leapfrog.max(1),
+            target_accept: config.target_accept,
+        }
+    }
+
+    fn set_step_size(&mut self, eps: f64) {
+        let eps = eps.max(1e-12);
+        self.eps = eps;
+        self.frozen_eps = Some(eps);
+        // Leave warmup: a manually pinned step size must not be re-adapted.
+        self.n_warmup = self.n_warmup.min(self.iter);
+    }
+
+    fn is_warming_up(&self) -> bool {
+        self.iter < self.n_warmup
+    }
+
+    fn step_size(&self) -> f64 {
+        if self.is_warming_up() {
+            self.eps
+        } else {
+            self.frozen_or_current()
+        }
+    }
+
+    fn frozen_or_current(&self) -> f64 {
+        match self.frozen_eps {
+            Some(e) => e,
+            // Freeze lazily on first read past warmup: the dual-averaging
+            // running mean, or the raw eps when there was no warmup —
+            // matching hmc_chain's `final_eps`.
+            None if self.n_warmup > 0 => self.da.frozen_step(),
+            None => self.eps,
+        }
+    }
+
+    /// One transition and, where it was accepted, the state it went to.
+    fn advance<T: Target, R: Rng>(
+        &mut self,
+        rng: &mut R,
+        target: &T,
+        record: bool,
+    ) -> (HmcStepInfo, Option<T::State>) {
+        let warming = self.is_warming_up();
+        let eps = if warming {
+            self.eps
+        } else {
+            let e = self.frozen_or_current();
+            self.frozen_eps = Some(e);
+            e
+        };
+
+        let mut trajectory = Vec::new();
+        let recorder = if record { Some(&mut trajectory) } else { None };
+        let (q_new, endpoint, alpha, divergent) = hmc_transition(
+            rng,
+            target,
+            &self.q,
+            self.lj_cur,
+            eps,
+            self.l,
+            &self.m_inv,
+            &self.mass_sqrt,
+            recorder,
+        );
+        let accepted = endpoint.is_some();
+        let state = endpoint.map(|(state, lj)| {
+            self.q = q_new;
+            self.lj_cur = lj;
+            state
+        });
+
+        if warming {
+            self.eps = self.da.update(alpha);
+            if self.mass_adapt_at.is_some() {
+                self.welford.push(&self.q);
+            }
+            if Some(self.iter + 1) == self.mass_adapt_at {
+                // Set M^{-1} to the estimated marginal variances and re-tune
+                // eps for the remaining warmup. Any positive diagonal mass
+                // keeps the kernel exact (module docs), so this only affects
+                // efficiency.
+                let vars = self.welford.variances();
+                for (i, &v) in vars.iter().enumerate() {
+                    self.m_inv[i] = v;
+                    self.mass_sqrt[i] = (1.0 / v).sqrt();
+                }
+                let eps_reset = find_reasonable_epsilon(
+                    rng,
+                    target,
+                    &self.q,
+                    self.lj_cur,
+                    &self.m_inv,
+                    &self.mass_sqrt,
+                );
+                self.da = DualAveraging::new(eps_reset, self.target_accept);
+                self.eps = eps_reset;
+            }
+        }
+        self.iter += 1;
+
+        let info = HmcStepInfo {
+            accepted,
+            divergent,
+            accept_prob: alpha,
+            step_size: eps,
+            trajectory,
+        };
+        (info, state)
+    }
 }
 
 /// Run a Hamiltonian Monte Carlo chain over the continuous sites of `model_fn`.
@@ -641,23 +834,11 @@ pub struct HmcStepInfo {
 /// assert!(session.trace().get_f64(&addr!("x")).is_some());
 /// ```
 pub struct HmcSession<A> {
+    kernel: Kernel,
     sites: Vec<Address>,
-    q: Vec<f64>,
     cur_a: A,
     cur_trace: Trace,
-    lj_cur: f64,
-    eps: f64,
-    frozen_eps: Option<f64>,
-    da: DualAveraging,
-    m_inv: Vec<f64>,
-    mass_sqrt: Vec<f64>,
-    welford: Welford,
-    mass_adapt_at: Option<usize>,
-    n_warmup: usize,
-    iter: usize,
-    l: usize,
     h: f64,
-    target_accept: f64,
 }
 
 impl<A: Clone> HmcSession<A> {
@@ -678,53 +859,21 @@ impl<A: Clone> HmcSession<A> {
             model_fn(),
         );
         let (sites, q) = positions_from_trace(&cur_trace);
-        let d = sites.len();
-
         let h = config.finite_diff_eps;
-        let l = config.n_leapfrog.max(1);
-        let m_inv = vec![1.0; d];
-        let mass_sqrt = vec![1.0; d];
-        let lj_cur = cur_trace.total_log_weight();
-
-        // With no continuous sites every step degenerates to a fresh prior
-        // draw; skip the epsilon search (it would divide by d = 0 nowhere,
-        // but there is nothing to tune).
-        let eps0 = if d == 0 {
-            1.0
-        } else {
-            match config.init_step_size {
-                Some(e) => e,
-                None => find_reasonable_epsilon(
-                    rng, model_fn, &cur_trace, &sites, &q, lj_cur, h, &m_inv, &mass_sqrt,
-                ),
-            }
+        let target = OfModel {
+            model_fn,
+            base: &cur_trace,
+            sites: &sites,
+            h,
         };
-        let da = DualAveraging::new(eps0, config.target_accept);
-        let welford = Welford::new(d);
-        let mass_adapt_at = if config.adapt_mass && n_warmup >= 4 {
-            Some(n_warmup / 2)
-        } else {
-            None
-        };
-
+        let lj = cur_trace.total_log_weight();
+        let kernel = Kernel::new(rng, &target, q, lj, n_warmup, &config);
         HmcSession {
+            kernel,
             sites,
-            q,
             cur_a,
             cur_trace,
-            lj_cur,
-            eps: eps0,
-            frozen_eps: None,
-            da,
-            m_inv,
-            mass_sqrt,
-            welford,
-            mass_adapt_at,
-            n_warmup,
-            iter: 0,
-            l,
             h,
-            target_accept: config.target_accept,
         }
     }
 
@@ -739,22 +888,18 @@ impl<A: Clone> HmcSession<A> {
     /// interactive use (a step-size slider); the kernel stays exact for any
     /// positive `eps`.
     pub fn set_step_size(&mut self, eps: f64) {
-        let eps = eps.max(1e-12);
-        self.eps = eps;
-        self.frozen_eps = Some(eps);
-        // Leave warmup: a manually pinned step size must not be re-adapted.
-        self.n_warmup = self.n_warmup.min(self.iter);
+        self.kernel.set_step_size(eps);
     }
 
     /// Change the number of leapfrog steps per proposal for subsequent
     /// transitions.
     pub fn set_n_leapfrog(&mut self, l: usize) {
-        self.l = l.max(1);
+        self.kernel.l = l.max(1);
     }
 
     /// The current position over the continuous sites.
     pub fn position(&self) -> &[f64] {
-        &self.q
+        &self.kernel.q
     }
 
     /// The model result at the current state.
@@ -769,32 +914,17 @@ impl<A: Clone> HmcSession<A> {
 
     /// The step size the next transition will use.
     pub fn step_size(&self) -> f64 {
-        if self.iter < self.n_warmup {
-            self.eps
-        } else {
-            self.frozen_or_current()
-        }
+        self.kernel.step_size()
     }
 
     /// Whether the next [`step`](HmcSession::step) still adapts (warmup phase).
     pub fn is_warming_up(&self) -> bool {
-        self.iter < self.n_warmup
+        self.kernel.is_warming_up()
     }
 
     /// Number of transitions taken so far (warmup included).
     pub fn iterations(&self) -> usize {
-        self.iter
-    }
-
-    fn frozen_or_current(&self) -> f64 {
-        match self.frozen_eps {
-            Some(e) => e,
-            // Freeze lazily on first read past warmup: the dual-averaging
-            // running mean, or the raw eps when there was no warmup —
-            // matching hmc_chain's `final_eps`.
-            None if self.n_warmup > 0 => self.da.frozen_step(),
-            None => self.eps,
-        }
+        self.kernel.iter
     }
 
     /// Advance the chain by one transition. Equivalent to
@@ -832,91 +962,194 @@ impl<A: Clone> HmcSession<A> {
                 model_fn(),
             );
             self.cur_a = a;
-            self.lj_cur = t.total_log_weight();
+            self.kernel.lj_cur = t.total_log_weight();
             self.cur_trace = t;
-            self.iter += 1;
+            self.kernel.iter += 1;
             return HmcStepInfo {
                 accepted: true,
                 divergent: false,
                 accept_prob: 1.0,
-                step_size: self.eps,
+                step_size: self.kernel.eps,
                 trajectory: Vec::new(),
             };
         }
 
-        let warming = self.iter < self.n_warmup;
-        let eps = if warming {
-            self.eps
-        } else {
-            let e = self.frozen_or_current();
-            self.frozen_eps = Some(e);
-            e
-        };
-
-        let mut trajectory = Vec::new();
-        let recorder = if record { Some(&mut trajectory) } else { None };
-        let (accepted, q_new, endpoint, alpha, divergent) = hmc_transition(
-            rng,
+        let target = OfModel {
             model_fn,
-            &self.cur_trace,
-            &self.sites,
-            &self.q,
-            self.lj_cur,
-            eps,
-            self.l,
-            self.h,
-            &self.m_inv,
-            &self.mass_sqrt,
-            recorder,
-        );
-        if accepted {
-            let (a, t, lj) = endpoint.unwrap();
+            base: &self.cur_trace,
+            sites: &self.sites,
+            h: self.h,
+        };
+        let (info, state) = self.kernel.advance(rng, &target, record);
+        if let Some((a, t)) = state {
             self.cur_a = a;
             self.cur_trace = t;
-            self.q = q_new;
-            self.lj_cur = lj;
         }
-
-        if warming {
-            self.eps = self.da.update(alpha);
-            if self.mass_adapt_at.is_some() {
-                self.welford.push(&self.q);
-            }
-            if Some(self.iter + 1) == self.mass_adapt_at {
-                // Set M^{-1} to the estimated marginal variances and re-tune
-                // eps for the remaining warmup. Any positive diagonal mass
-                // keeps the kernel exact (module docs), so this only affects
-                // efficiency.
-                let vars = self.welford.variances();
-                for (i, &v) in vars.iter().enumerate() {
-                    self.m_inv[i] = v;
-                    self.mass_sqrt[i] = (1.0 / v).sqrt();
-                }
-                let eps_reset = find_reasonable_epsilon(
-                    rng,
-                    model_fn,
-                    &self.cur_trace,
-                    &self.sites,
-                    &self.q,
-                    self.lj_cur,
-                    self.h,
-                    &self.m_inv,
-                    &self.mass_sqrt,
-                );
-                self.da = DualAveraging::new(eps_reset, self.target_accept);
-                self.eps = eps_reset;
-            }
-        }
-        self.iter += 1;
-
-        HmcStepInfo {
-            accepted,
-            divergent,
-            accept_prob: alpha,
-            step_size: eps,
-            trajectory,
-        }
+        info
     }
+}
+
+/// An HMC chain over a density that the caller supplies with its gradient, one
+/// transition at a time.
+///
+/// The kernel, its warmup and [`HMCConfig`] are those of [`HmcSession`];
+/// [`HMCConfig::finite_diff_eps`] is not used. The density is passed to every
+/// call and must be the same each time.
+///
+/// # Example
+///
+/// ```rust
+/// use fugue::inference::hmc::{HMCConfig, HmcDensitySession, LogDensity};
+/// use rand::{rngs::StdRng, SeedableRng};
+///
+/// /// Two standard normals with correlation 0.9.
+/// struct Correlated;
+/// impl LogDensity for Correlated {
+///     fn dim(&self) -> usize {
+///         2
+///     }
+///     fn log_density(&self, q: &[f64]) -> f64 {
+///         -(q[0] * q[0] - 1.8 * q[0] * q[1] + q[1] * q[1]) / 0.38
+///     }
+///     fn gradient(&self, q: &[f64], out: &mut [f64]) {
+///         out[0] = -(2.0 * q[0] - 1.8 * q[1]) / 0.38;
+///         out[1] = -(2.0 * q[1] - 1.8 * q[0]) / 0.38;
+///     }
+/// }
+///
+/// let mut rng = StdRng::seed_from_u64(1);
+/// let mut session =
+///     HmcDensitySession::new(&mut rng, &Correlated, &[0.0, 0.0], 200, HMCConfig::default())?;
+/// for _ in 0..300 {
+///     let info = session.step(&mut rng, &Correlated);
+///     assert!(!info.divergent);
+/// }
+/// assert_eq!(session.position().len(), 2);
+/// # Ok::<(), fugue::FugueError>(())
+/// ```
+pub struct HmcDensitySession {
+    kernel: Kernel,
+}
+
+impl HmcDensitySession {
+    /// Start a chain at `start`.
+    ///
+    /// `Err` when `start` has not [`LogDensity::dim`] coordinates, when there
+    /// are none, or when the density there is zero or not a number: such a
+    /// chain could not leave.
+    pub fn new<R: Rng>(
+        rng: &mut R,
+        density: &impl LogDensity,
+        start: &[f64],
+        n_warmup: usize,
+        config: HMCConfig,
+    ) -> FugueResult<Self> {
+        let dim = density.dim();
+        if start.len() != dim || dim == 0 {
+            return Err(FugueError::InvalidParameters {
+                distribution: "HmcDensitySession".to_string(),
+                reason: format!(
+                    "the start has {} coordinates and the density {dim}; both need the same number, and at least one",
+                    start.len()
+                ),
+                code: ErrorCode::InvalidCount,
+                context: ErrorContext::new(),
+            });
+        }
+        let lj = density.log_density(start);
+        if !lj.is_finite() {
+            return Err(FugueError::InvalidParameters {
+                distribution: "HmcDensitySession".to_string(),
+                reason: format!("the log-density at the start is {lj}"),
+                code: ErrorCode::InvalidProbability,
+                context: ErrorContext::new(),
+            });
+        }
+        let kernel = Kernel::new(
+            rng,
+            &OfDensity(density),
+            start.to_vec(),
+            lj,
+            n_warmup,
+            &config,
+        );
+        Ok(HmcDensitySession { kernel })
+    }
+
+    /// Advance the chain by one transition.
+    pub fn step<R: Rng>(&mut self, rng: &mut R, density: &impl LogDensity) -> HmcStepInfo {
+        self.kernel.advance(rng, &OfDensity(density), false).0
+    }
+
+    /// Advance the chain by one transition, recording the leapfrog trajectory,
+    /// at one more evaluation of the density for each point.
+    pub fn step_recorded<R: Rng>(&mut self, rng: &mut R, density: &impl LogDensity) -> HmcStepInfo {
+        self.kernel.advance(rng, &OfDensity(density), true).0
+    }
+
+    /// Change the number of leapfrog steps for the next transitions.
+    ///
+    /// Drawing it anew before each one keeps the kernel exact, as long as the
+    /// draw does not look at the position, and it is the cure for a path that
+    /// always comes back to where it began: with a fixed length near a period
+    /// of the density, the chain hardly moves and accepts nearly everything.
+    pub fn set_n_leapfrog(&mut self, l: usize) {
+        self.kernel.l = l.max(1);
+    }
+
+    /// The current position.
+    pub fn position(&self) -> &[f64] {
+        &self.kernel.q
+    }
+
+    /// The log-density at the current position, up to the caller's constant.
+    pub fn log_density(&self) -> f64 {
+        self.kernel.lj_cur
+    }
+
+    /// The step size the next transition will use.
+    pub fn step_size(&self) -> f64 {
+        self.kernel.step_size()
+    }
+
+    /// Whether the next step still adapts.
+    pub fn is_warming_up(&self) -> bool {
+        self.kernel.is_warming_up()
+    }
+
+    /// Number of transitions taken so far, warmup included.
+    pub fn iterations(&self) -> usize {
+        self.kernel.iter
+    }
+}
+
+/// [`hmc_chain`] over a density that the caller supplies with its gradient,
+/// from `start`: `n_samples` positions after `n_warmup` adapting transitions.
+///
+/// A chain says nothing by itself of whether it has converged: run several from
+/// different starts and ask [`crate::inference::convergence`]. Use
+/// [`HmcDensitySession`] to see each transition, the divergent ones too, or to
+/// vary the length of the path, which is fixed here
+/// ([`HmcDensitySession::set_n_leapfrog`]).
+///
+/// `Err` as in [`HmcDensitySession::new`].
+pub fn hmc_density_chain<R: Rng>(
+    rng: &mut R,
+    density: &impl LogDensity,
+    start: &[f64],
+    n_samples: usize,
+    n_warmup: usize,
+    config: HMCConfig,
+) -> FugueResult<Vec<Vec<f64>>> {
+    let mut session = HmcDensitySession::new(rng, density, start, n_warmup, config)?;
+    for _ in 0..n_warmup {
+        session.step(rng, density);
+    }
+    let mut next = || {
+        session.step(rng, density);
+        session.position().to_vec()
+    };
+    Ok((0..n_samples).map(|_| next()).collect())
 }
 
 #[cfg(test)]
