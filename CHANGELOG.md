@@ -12,6 +12,18 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
 
 ### Added
 
+- **HMC over a density that the caller supplies with its gradient:
+  `LogDensity`, `HmcDensitySession` and `hmc_density_chain`.** `hmc_chain`
+  runs the model `2·d` times for each force, since a model is a closure that
+  cannot be differentiated. A caller who has the density in another form (by
+  hand, or compiled from a model whose data are already counts) can now give
+  it, and one gradient takes the place of those runs. The kernel, its warmup
+  and `HMCConfig` are those of `hmc_chain`, and it stays exact for the density
+  given whatever the gradient is. `HmcDensitySession::set_n_leapfrog` lets the
+  path vary in length, for densities on which a fixed one comes back to its
+  start. `hmc_chain` and `HmcSession` are rebuilt on the same kernel and give
+  the same chains to the last bit.
+
 - **Convergence diagnostics on plain chains: `rank_normalized_r_hat`,
   `split_r_hat`, `ess_bulk`, `ess_tail`, `ess_mean`, `ess_quantile`,
   `mcse_mean` and `mcse_quantile`**, in a new `inference::convergence` module

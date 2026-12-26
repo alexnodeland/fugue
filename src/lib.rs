@@ -71,7 +71,10 @@ pub use inference::diagnostics::{
     summarize_f64_parameter, Diagnostics, ParameterSummary,
 };
 pub use inference::enumerate::{enumerate_posterior, Assignment, Enumeration, EnumerationError};
-pub use inference::hmc::{hmc_chain, HMCConfig, HmcSession, HmcStepInfo, LeapfrogPoint};
+pub use inference::hmc::{
+    hmc_chain, hmc_density_chain, HMCConfig, HmcDensitySession, HmcSession, HmcStepInfo,
+    LeapfrogPoint, LogDensity,
+};
 pub use inference::mcmc_utils::{
     effective_sample_size_mcmc, effective_sample_size_multichain, geweke_diagnostic,
     DiminishingAdaptation,
