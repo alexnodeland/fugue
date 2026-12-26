@@ -12,6 +12,22 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
 
 ### Added
 
+- **Convergence diagnostics on plain chains: `rank_normalized_r_hat`,
+  `split_r_hat`, `ess_bulk`, `ess_tail`, `ess_mean`, `ess_quantile`,
+  `mcse_mean` and `mcse_quantile`**, in a new `inference::convergence` module
+  and exported at the crate root. The existing diagnostics read one address
+  out of traces; these take the draws, one slice per chain, so they also serve
+  a quantity computed from a trace. They are the definitions of Vehtari et al.
+  (2021): the rank-normalized R-hat sees chains that differ only in spread and
+  works without a finite variance, and the Monte Carlo standard errors say how
+  far a mean or a quantile may be off because the draws are finite, which the
+  crate had no way to ask. Checked against ArviZ on twelve sets of chains, and
+  the standard errors against the actual errors of 400 simulated runs. What
+  cannot be judged (too few draws, unequal lengths, a draw that is not finite,
+  draws all the same) is NaN. Unlike `effective_sample_size_multichain`, an
+  effective sample size here may exceed the number of draws, for chains whose
+  neighbours are negatively correlated. Nothing existing changes behaviour.
+
 - **An opt-in check for a repeated observation address:
   `run_with_unique_observations`, `CheckObservations` and
   `ObservedAddresses`**, in a new `runtime::observe_check` module and

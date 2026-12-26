@@ -264,6 +264,16 @@ if r_hat.is_finite() {
 }
 ```
 
+### `convergence.rs` - Diagnostics on Plain Chains
+
+The definitions of Vehtari et al. (2021), on draws given as one slice per chain, so they also serve a quantity computed from a trace.
+
+- `rank_normalized_r_hat`, `split_r_hat`: do the chains agree? Below 1.01 is the paper's advice for the first.
+- `ess_bulk`, `ess_tail`, `ess_mean`, `ess_quantile`: how many independent draws are these worth?
+- `mcse_mean`, `mcse_quantile`: how far may a summary be off because the draws are finite?
+
+What cannot be judged is NaN, so write a check as `r_hat < 1.01`, which NaN fails.
+
 ### `validation.rs` - Statistical Validation
 
 **Key Functions:**
