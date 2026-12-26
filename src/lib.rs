@@ -72,8 +72,8 @@ pub use inference::diagnostics::{
 };
 pub use inference::enumerate::{enumerate_posterior, Assignment, Enumeration, EnumerationError};
 pub use inference::hmc::{
-    hmc_chain, hmc_density_chain, HMCConfig, HmcDensitySession, HmcSession, HmcStepInfo,
-    LeapfrogPoint, LogDensity,
+    hmc_chain, hmc_chain_unconstrained, hmc_density_chain, HMCConfig, HmcDensitySession,
+    HmcSession, HmcStepInfo, LeapfrogPoint, LogDensity, Unconstrained,
 };
 pub use inference::mcmc_utils::{
     effective_sample_size_mcmc, effective_sample_size_multichain, geweke_diagnostic,

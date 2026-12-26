@@ -62,8 +62,11 @@
 //!   handled by the target itself: a proposal that leaves the support scores
 //!   `log π = −∞`, which makes the trajectory *divergent* and forces rejection.
 //!   This is correct but can be inefficient near a hard boundary (the trajectory
-//!   is frequently rejected there); reparameterizing to an unconstrained space is
-//!   the standard remedy and is left to the user.
+//!   is frequently rejected there), and a model that builds a distribution from
+//!   such a site is run with values it may not expect. The standard remedy is to
+//!   move on unconstrained coordinates: [`hmc_chain_unconstrained`] and
+//!   [`HmcSession::unconstrained`] do it for a model, by the [`Support`] of each
+//!   site, and [`Unconstrained`] for a density.
 //!
 //! Only `f64` sites participate in the dynamics. Any discrete sites in the trace
 //! are held fixed at their current values for the duration of the HMC update
@@ -93,9 +96,12 @@
 //! ```
 
 use crate::core::address::Address;
+use crate::core::distribution::{Distribution, Support};
 use crate::core::model::Model;
+use crate::core::numerical::log1p_exp;
 use crate::error::{ErrorCode, ErrorContext, FugueError, FugueResult};
-use crate::runtime::handler::run;
+use crate::runtime::delegate::{Delegate, Overrides};
+use crate::runtime::handler::{run, Handler};
 use crate::runtime::interpreters::{PriorHandler, ScoreGivenTrace};
 use crate::runtime::trace::{ChoiceValue, Trace};
 
@@ -296,6 +302,15 @@ pub trait LogDensity {
     fn gradient(&self, q: &[f64], out: &mut [f64]);
 }
 
+fn refused(what: &str, reason: String, code: ErrorCode) -> FugueError {
+    FugueError::InvalidParameters {
+        distribution: what.to_string(),
+        reason,
+        code,
+        context: ErrorContext::new(),
+    }
+}
+
 struct OfDensity<'a, D>(&'a D);
 
 impl<D: LogDensity> Target for OfDensity<'_, D> {
@@ -317,13 +332,232 @@ impl<D: LogDensity> Target for OfDensity<'_, D> {
     }
 }
 
+/// The value in `support` at the unconstrained coordinate `y`, and the logarithm of its derivative: the
+/// exponential for a positive value, the logistic function between two bounds, `y` itself otherwise.
+///
+/// Where the value rounds to a bound it is some value inside, with a logarithm of negative infinity: a model
+/// run there goes on and the position is rejected.
+fn constrained(support: Support, y: f64) -> (f64, f64) {
+    match support {
+        Support::Positive => {
+            let x = y.exp();
+            if x > 0.0 && x.is_finite() {
+                (x, y)
+            } else {
+                (1.0, f64::NEG_INFINITY)
+            }
+        }
+        Support::Bounded { lower, upper } if lower < upper => {
+            let width = upper - lower;
+            let x = lower + width / (1.0 + (-y).exp());
+            if lower < x && x < upper {
+                (x, width.ln() - log1p_exp(y) - log1p_exp(-y))
+            } else {
+                (lower + 0.5 * width, f64::NEG_INFINITY)
+            }
+        }
+        _ => (y, 0.0),
+    }
+}
+
+/// The coordinate at which [`constrained`] gives `x`; infinite at a bound and NaN outside.
+fn unconstrained(support: Support, x: f64) -> f64 {
+    match support {
+        Support::Positive => x.ln(),
+        Support::Bounded { lower, upper } if lower < upper => ((x - lower) / (upper - x)).ln(),
+        _ => x,
+    }
+}
+
+/// A [`LogDensity`] over quantities that are positive or between bounds, as one over all of `R^d`.
+///
+/// A positive quantity moves by its logarithm and one between bounds by its
+/// logit. The log-density has the logarithm of the map's derivative added, so
+/// the constrained values of the chain are distributed as `density` says; the
+/// chain never proposes a value outside, where a path would be lost.
+///
+/// A value within rounding of a bound cannot be told from it and is rejected.
+/// Next to an upper bound that is about `1e-16` of the interval; a density with
+/// weight there should be written for the distance from that bound.
+///
+/// ```rust
+/// use fugue::inference::hmc::{hmc_density_chain, HMCConfig, LogDensity, Unconstrained};
+/// use fugue::Support;
+/// use rand::{rngs::StdRng, SeedableRng};
+///
+/// /// A rate after 3 successes in 10 trials, on its natural scale.
+/// struct Rate;
+/// impl LogDensity for Rate {
+///     fn dim(&self) -> usize {
+///         1
+///     }
+///     fn log_density(&self, q: &[f64]) -> f64 {
+///         3.0 * q[0].ln() + 7.0 * (1.0 - q[0]).ln()
+///     }
+///     fn gradient(&self, q: &[f64], out: &mut [f64]) {
+///         out[0] = 3.0 / q[0] - 7.0 / (1.0 - q[0]);
+///     }
+/// }
+///
+/// let rate = Unconstrained::new(Rate, vec![Support::Bounded { lower: 0.0, upper: 1.0 }])?;
+/// let start = rate.unconstrain(&[0.5])?;
+/// let mut rng = StdRng::seed_from_u64(1);
+/// let config = HMCConfig { n_leapfrog: 5, ..HMCConfig::default() };
+/// let chain = hmc_density_chain(&mut rng, &rate, &start, 2000, 500, config)?;
+/// let mean = chain.iter().map(|y| rate.constrain(y)[0]).sum::<f64>() / 2000.0;
+/// assert!((mean - 4.0 / 12.0).abs() < 0.03);
+/// # Ok::<(), fugue::FugueError>(())
+/// ```
+#[derive(Clone, Debug)]
+pub struct Unconstrained<D> {
+    density: D,
+    supports: Vec<Support>,
+}
+
+impl<D: LogDensity> Unconstrained<D> {
+    /// `supports` has one entry for each coordinate of `density`.
+    ///
+    /// `Err` when their numbers differ, or when an interval is empty or not
+    /// finite.
+    pub fn new(density: D, supports: Vec<Support>) -> FugueResult<Self> {
+        if supports.len() != density.dim() {
+            return Err(refused(
+                "Unconstrained",
+                format!(
+                    "{} supports for {} coordinates",
+                    supports.len(),
+                    density.dim()
+                ),
+                ErrorCode::InvalidCount,
+            ));
+        }
+        for s in &supports {
+            if let Support::Bounded { lower, upper } = s {
+                if lower >= upper || !(upper - lower).is_finite() {
+                    return Err(refused(
+                        "Unconstrained",
+                        format!("{lower} to {upper} is not a finite interval"),
+                        ErrorCode::InvalidRange,
+                    ));
+                }
+            }
+        }
+        Ok(Unconstrained { density, supports })
+    }
+
+    /// The values at the chain's position `y`.
+    pub fn constrain(&self, y: &[f64]) -> Vec<f64> {
+        let one = |(s, y): (&Support, &f64)| constrained(*s, *y).0;
+        self.supports.iter().zip(y).map(one).collect()
+    }
+
+    /// The chain's position at the values `x`. `Err` when one of them is not
+    /// inside its support.
+    pub fn unconstrain(&self, x: &[f64]) -> FugueResult<Vec<f64>> {
+        let y: Vec<f64> = self
+            .supports
+            .iter()
+            .zip(x)
+            .map(|(s, x)| unconstrained(*s, *x))
+            .collect();
+        if x.len() != self.supports.len() || y.iter().any(|y| !y.is_finite()) {
+            return Err(refused(
+                "Unconstrained",
+                format!("{x:?} is not inside {:?}", self.supports),
+                ErrorCode::InvalidRange,
+            ));
+        }
+        Ok(y)
+    }
+}
+
+impl<D: LogDensity> LogDensity for Unconstrained<D> {
+    fn dim(&self) -> usize {
+        self.supports.len()
+    }
+
+    fn log_density(&self, y: &[f64]) -> f64 {
+        let slopes = |(s, y): (&Support, &f64)| constrained(*s, *y).1;
+        let slope: f64 = self.supports.iter().zip(y).map(slopes).sum();
+        if slope == f64::NEG_INFINITY {
+            return slope;
+        }
+        self.density.log_density(&self.constrain(y)) + slope
+    }
+
+    fn gradient(&self, y: &[f64], out: &mut [f64]) {
+        self.density.gradient(&self.constrain(y), out);
+        for ((g, s), y) in out.iter_mut().zip(&self.supports).zip(y) {
+            // the slope of the map, and of the logarithm of that slope
+            let (_, slope) = constrained(*s, *y);
+            let bend = match s {
+                Support::Real => 0.0,
+                Support::Positive => 1.0,
+                Support::Bounded { .. } => -(0.5 * y).tanh(),
+            };
+            *g = *g * slope.exp() + bend;
+        }
+    }
+}
+
+/// Reads the coordinates of a trace's continuous sites as unconstrained ones, each by the support that its
+/// distribution has when the program comes to it, and adds up the logarithms of the slopes. A site's bounds
+/// may depend on the sites before it: the map's derivative is then triangular, and the sum is still right.
+struct Constrain<'a> {
+    slope: &'a mut f64,
+}
+
+impl Overrides<ScoreGivenTrace> for Constrain<'_> {
+    fn on_sample_f64(
+        &mut self,
+        inner: &mut ScoreGivenTrace,
+        addr: &Address,
+        dist: &dyn Distribution<f64>,
+    ) -> f64 {
+        if let Some(choice) = inner.base.choices.get_mut(addr) {
+            if let ChoiceValue::F64(y) = choice.value {
+                let (x, slope) = constrained(dist.support(), y);
+                choice.value = ChoiceValue::F64(x);
+                *self.slope += slope;
+            }
+        }
+        inner.on_sample_f64(addr, dist)
+    }
+}
+
+/// The other way: notes the unconstrained coordinate of each continuous site.
+struct Free<'a>(&'a mut std::collections::BTreeMap<Address, f64>);
+
+impl Overrides<ScoreGivenTrace> for Free<'_> {
+    fn on_sample_f64(
+        &mut self,
+        inner: &mut ScoreGivenTrace,
+        addr: &Address,
+        dist: &dyn Distribution<f64>,
+    ) -> f64 {
+        let x = inner.on_sample_f64(addr, dist);
+        // a prior draw can round to a bound; the chain starts next to it
+        let y = unconstrained(dist.support(), x);
+        self.0.insert(
+            addr.clone(),
+            if dist.support() == Support::Real {
+                y
+            } else {
+                y.clamp(-30.0, 30.0)
+            },
+        );
+        x
+    }
+}
+
 /// A model with everything but its continuous sites held at `base`, and a force by finite differences of
-/// width `h`.
+/// width `h`. With `free` the positions are unconstrained coordinates.
 struct OfModel<'a, F> {
     model_fn: &'a F,
     base: &'a Trace,
     sites: &'a [Address],
     h: f64,
+    free: bool,
 }
 
 impl<A, F: Fn() -> Model<A>> Target for OfModel<'_, F> {
@@ -359,14 +593,18 @@ impl<A, F: Fn() -> Model<A>> Target for OfModel<'_, F> {
     /// The model result and the freshly scored trace. One model execution.
     fn state(&self, q: &[f64]) -> ((A, Trace), f64) {
         let candidate = trace_with_positions(self.base, self.sites, q);
-        let (a, scored) = run(
-            ScoreGivenTrace {
-                base: candidate,
-                trace: Trace::default(),
-            },
-            (self.model_fn)(),
-        );
-        let lw = scored.total_log_weight();
+        let score = ScoreGivenTrace {
+            base: candidate,
+            trace: Trace::default(),
+        };
+        let mut slope = 0.0;
+        let (a, scored) = if self.free {
+            let constrain = Constrain { slope: &mut slope };
+            run(Delegate::with(score, constrain), (self.model_fn)())
+        } else {
+            run(score, (self.model_fn)())
+        };
+        let lw = scored.total_log_weight() + slope;
         ((a, scored), lw)
     }
 }
@@ -763,13 +1001,51 @@ pub fn hmc_chain<A: Clone, R: Rng>(
     n_warmup: usize,
     config: HMCConfig,
 ) -> Vec<(A, Trace)> {
-    let mut session = HmcSession::new(rng, &model_fn, n_warmup, config);
+    let session = HmcSession::new(rng, &model_fn, n_warmup, config);
+    run_chain(session, rng, &model_fn, n_samples, n_warmup)
+}
+
+/// [`hmc_chain`] on unconstrained coordinates, for models with positive or
+/// bounded continuous sites: see [`HmcSession::unconstrained`].
+///
+/// ```rust
+/// use fugue::inference::hmc::{hmc_chain_unconstrained, HMCConfig};
+/// use fugue::*;
+/// use rand::{rngs::StdRng, SeedableRng};
+///
+/// // a scale that has to be positive
+/// let model = || {
+///     sample(addr!("s"), Gamma::new(2.0, 1.0).unwrap())
+///         .bind(|s| observe(addr!("y"), Normal::new(0.0, s).unwrap(), 1.5).map(move |_| s))
+/// };
+/// let mut rng = StdRng::seed_from_u64(1);
+/// let samples = hmc_chain_unconstrained(&mut rng, model, 200, 200, HMCConfig::default());
+/// assert!(samples.iter().all(|(s, _)| *s > 0.0));
+/// ```
+pub fn hmc_chain_unconstrained<A: Clone, R: Rng>(
+    rng: &mut R,
+    model_fn: impl Fn() -> Model<A>,
+    n_samples: usize,
+    n_warmup: usize,
+    config: HMCConfig,
+) -> Vec<(A, Trace)> {
+    let session = HmcSession::unconstrained(rng, &model_fn, n_warmup, config);
+    run_chain(session, rng, &model_fn, n_samples, n_warmup)
+}
+
+fn run_chain<A: Clone, R: Rng>(
+    mut session: HmcSession<A>,
+    rng: &mut R,
+    model_fn: &impl Fn() -> Model<A>,
+    n_samples: usize,
+    n_warmup: usize,
+) -> Vec<(A, Trace)> {
     for _ in 0..n_warmup {
-        session.step(rng, &model_fn);
+        session.step(rng, model_fn);
     }
     let mut out = Vec::with_capacity(n_samples);
     for _ in 0..n_samples {
-        session.step(rng, &model_fn);
+        session.step(rng, model_fn);
         out.push((session.result().clone(), session.trace().clone()));
     }
     out
@@ -839,6 +1115,7 @@ pub struct HmcSession<A> {
     cur_a: A,
     cur_trace: Trace,
     h: f64,
+    free: bool,
 }
 
 impl<A: Clone> HmcSession<A> {
@@ -851,22 +1128,73 @@ impl<A: Clone> HmcSession<A> {
         n_warmup: usize,
         config: HMCConfig,
     ) -> Self {
-        let (cur_a, cur_trace) = run(
+        Self::start(rng, model_fn, n_warmup, config, false)
+    }
+
+    /// The same chain on unconstrained coordinates.
+    ///
+    /// A site whose distribution is positive moves by its logarithm, and one
+    /// between two bounds by its logit, as [`Support`] says of it, with the
+    /// logarithm of the slope added to the target. So the posterior is the same,
+    /// no path is lost at a bound, and the model is never run with a value
+    /// outside: a scale that is a latent site stays positive, where
+    /// [`HmcSession::new`] would try a negative one. The bounds of a site may
+    /// depend on the sites before it.
+    ///
+    /// [`position`](HmcSession::position) and the recorded trajectories are then
+    /// in those coordinates. The [`trace`](HmcSession::trace) and the
+    /// [`result`](HmcSession::result) have the values themselves, and the
+    /// trace's weights are the model's own.
+    pub fn unconstrained<R: Rng>(
+        rng: &mut R,
+        model_fn: &impl Fn() -> Model<A>,
+        n_warmup: usize,
+        config: HMCConfig,
+    ) -> Self {
+        Self::start(rng, model_fn, n_warmup, config, true)
+    }
+
+    fn start<R: Rng>(
+        rng: &mut R,
+        model_fn: &impl Fn() -> Model<A>,
+        n_warmup: usize,
+        config: HMCConfig,
+        free: bool,
+    ) -> Self {
+        let (mut cur_a, mut cur_trace) = run(
             PriorHandler {
                 rng,
                 trace: Trace::default(),
             },
             model_fn(),
         );
-        let (sites, q) = positions_from_trace(&cur_trace);
+        let (sites, mut q) = positions_from_trace(&cur_trace);
         let h = config.finite_diff_eps;
+        let mut lj = cur_trace.total_log_weight();
+        if free {
+            let mut at = std::collections::BTreeMap::new();
+            let score = ScoreGivenTrace {
+                base: cur_trace.clone(),
+                trace: Trace::default(),
+            };
+            run(Delegate::with(score, Free(&mut at)), model_fn());
+            q = sites.iter().map(|s| at[s]).collect();
+            let target = OfModel {
+                model_fn,
+                base: &cur_trace,
+                sites: &sites,
+                h,
+                free,
+            };
+            ((cur_a, cur_trace), lj) = target.state(&q);
+        }
         let target = OfModel {
             model_fn,
             base: &cur_trace,
             sites: &sites,
             h,
+            free,
         };
-        let lj = cur_trace.total_log_weight();
         let kernel = Kernel::new(rng, &target, q, lj, n_warmup, &config);
         HmcSession {
             kernel,
@@ -874,6 +1202,7 @@ impl<A: Clone> HmcSession<A> {
             cur_a,
             cur_trace,
             h,
+            free,
         }
     }
 
@@ -897,7 +1226,8 @@ impl<A: Clone> HmcSession<A> {
         self.kernel.l = l.max(1);
     }
 
-    /// The current position over the continuous sites.
+    /// The current position over the continuous sites, in unconstrained
+    /// coordinates for a session made by [`HmcSession::unconstrained`].
     pub fn position(&self) -> &[f64] {
         &self.kernel.q
     }
@@ -979,6 +1309,7 @@ impl<A: Clone> HmcSession<A> {
             base: &self.cur_trace,
             sites: &self.sites,
             h: self.h,
+            free: self.free,
         };
         let (info, state) = self.kernel.advance(rng, &target, record);
         if let Some((a, t)) = state {
@@ -1046,24 +1377,22 @@ impl HmcDensitySession {
     ) -> FugueResult<Self> {
         let dim = density.dim();
         if start.len() != dim || dim == 0 {
-            return Err(FugueError::InvalidParameters {
-                distribution: "HmcDensitySession".to_string(),
-                reason: format!(
+            return Err(refused(
+                "HmcDensitySession",
+                format!(
                     "the start has {} coordinates and the density {dim}; both need the same number, and at least one",
                     start.len()
                 ),
-                code: ErrorCode::InvalidCount,
-                context: ErrorContext::new(),
-            });
+                ErrorCode::InvalidCount,
+            ));
         }
         let lj = density.log_density(start);
         if !lj.is_finite() {
-            return Err(FugueError::InvalidParameters {
-                distribution: "HmcDensitySession".to_string(),
-                reason: format!("the log-density at the start is {lj}"),
-                code: ErrorCode::InvalidProbability,
-                context: ErrorContext::new(),
-            });
+            return Err(refused(
+                "HmcDensitySession",
+                format!("the log-density at the start is {lj}"),
+                ErrorCode::InvalidProbability,
+            ));
         }
         let kernel = Kernel::new(
             rng,
