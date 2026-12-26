@@ -69,13 +69,11 @@ impl LogDensity for Wall {
     }
 }
 
+/// A function of the position and its true mean.
+type Mean<'a> = (&'a dyn Fn(&[f64]) -> f64, f64);
+
 /// Four chains; for each function its mean must be the true one within four of its standard errors.
-fn means(
-    d: &impl LogDensity,
-    start: &[f64],
-    config: HMCConfig,
-    of: &[(&dyn Fn(&[f64]) -> f64, f64)],
-) {
+fn means(d: &impl LogDensity, start: &[f64], config: HMCConfig, of: &[Mean]) {
     let chains: Vec<Vec<Vec<f64>>> = (0..4)
         .map(|s| {
             hmc_density_chain(&mut StdRng::seed_from_u64(s), d, start, 3000, 600, config).unwrap()
@@ -179,15 +177,15 @@ fn a_model_and_its_density_make_the_same_chain() {
 #[test]
 fn a_start_that_cannot_be_left_is_an_error() {
     let mut rng = StdRng::seed_from_u64(1);
-    let mut of =
-        |start: &[f64]| hmc_density_chain(&mut rng, &Wall, start, 5, 5, HMCConfig::default());
-    assert_eq!(
-        of(&[-1.0]).unwrap_err().code(),
-        ErrorCode::InvalidProbability
-    );
-    assert_eq!(of(&[]).unwrap_err().code(), ErrorCode::InvalidCount);
-    assert_eq!(of(&[1.0, 2.0]).unwrap_err().code(), ErrorCode::InvalidCount);
-    assert_eq!(of(&[1.0]).unwrap().len(), 5);
+    let mut of = |start: &[f64]| {
+        hmc_density_chain(&mut rng, &Wall, start, 5, 5, HMCConfig::default())
+            .map(|c| c.len())
+            .map_err(|e| e.code())
+    };
+    assert_eq!(of(&[-1.0]), Err(ErrorCode::InvalidProbability));
+    assert_eq!(of(&[]), Err(ErrorCode::InvalidCount));
+    assert_eq!(of(&[1.0, 2.0]), Err(ErrorCode::InvalidCount));
+    assert_eq!(of(&[1.0]), Ok(5));
 }
 
 /// Twenty steps are one period of the wider direction: the chain comes back to where it was. Paths of
