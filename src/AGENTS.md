@@ -27,6 +27,7 @@ src/
 │   ├── smc/            # Sequential Monte Carlo
 │   ├── vi/             # Variational Inference
 │   ├── abc/            # Approximate Bayesian Computation
+│   ├── convergence.rs  # R-hat, ESS and Monte Carlo errors on plain chains
 │   └── diagnostics.rs  # Convergence and validation tools
 ├── error.rs            # Comprehensive error handling
 └── macros.rs           # Procedural macros (prob!, plate!, addr!)

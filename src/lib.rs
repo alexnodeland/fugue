@@ -61,6 +61,10 @@ pub use error::{ErrorCategory, ErrorCode, ErrorContext, FugueError, FugueResult,
 pub use inference::abc::{
     abc_rejection, abc_scalar_summary, abc_smc, DistanceFunction, EuclideanDistance,
 };
+pub use inference::convergence::{
+    ess_bulk, ess_mean, ess_quantile, ess_tail, mcse_mean, mcse_quantile, rank_normalized_r_hat,
+    split_r_hat,
+};
 pub use inference::diagnostics::{
     classic_r_hat_f64, extract_bool_values, extract_f64_values, extract_i64_values,
     extract_u64_values, extract_usize_values, print_diagnostics, r_hat_f64,

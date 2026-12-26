@@ -1,5 +1,6 @@
 #![doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/docs/inference/README.md"))]
 pub mod abc;
+pub mod convergence;
 pub mod diagnostics;
 pub mod enumerate;
 pub mod hmc;

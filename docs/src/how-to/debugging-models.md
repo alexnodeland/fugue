@@ -145,6 +145,8 @@ where $\rho_t$ is the lag-$t$ autocorrelation and $mn$ is the total number of sa
 
 `effective_sample_size_mcmc` (in `fugue::inference::mcmc_utils`, used above) computes ESS for a single chain. Fugue also provides `effective_sample_size_multichain`, which pools autocorrelation and between-chain variance across all chains at once — prefer it over averaging single-chain ESS values when you have more than one chain.
 
+For the draws themselves, or for a quantity computed from them, `fugue::inference::convergence` takes plain chains of numbers. `rank_normalized_r_hat` also sees chains that differ only in spread, `ess_bulk` and `ess_tail` separate the middle of the distribution from its tails, and `mcse_mean` and `mcse_quantile` say how far a summary may be off because the draws are finite.
+
 **Convergence Indicators:**
 
 - **Split-R-hat < 1.1**: Chains have converged
