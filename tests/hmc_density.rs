@@ -216,3 +216,57 @@ fn a_path_of_varying_length_does_not_come_back_to_its_start() {
     assert!(r_hat(false) > 1.05, "{}", r_hat(false));
     assert!(r_hat(true) < 1.01, "{}", r_hat(true));
 }
+
+#[test]
+fn a_session_over_a_model_obeys_its_controls() {
+    let mut rng = StdRng::seed_from_u64(5);
+    // defined everywhere, so no size that is tried can be too large for it
+    let model = || {
+        sample(addr!("mu"), Normal::new(0.0, 1.0).unwrap())
+            .bind(|mu| observe(addr!("y"), Normal::new(mu, 1.0).unwrap(), 0.7).map(move |_| mu))
+    };
+    let mut s = HmcSession::new(&mut rng, &model, 50, HMCConfig::default());
+    assert_eq!((s.iterations(), s.is_warming_up()), (0, true));
+    // in warmup the step size moves with every transition
+    let mut sizes = vec![s.step_size()];
+    for _ in 0..3 {
+        s.step(&mut rng, &model);
+        sizes.push(s.step_size());
+    }
+    assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
+    // a size that is set ends the warmup, and stays
+    s.set_step_size(0.125);
+    s.set_n_leapfrog(3);
+    assert_eq!((s.iterations(), s.is_warming_up()), (3, false));
+    for _ in 0..5 {
+        let info = s.step_recorded(&mut rng, &model);
+        assert_eq!((info.step_size, s.step_size()), (0.125, 0.125));
+        // the start, and one point for each step of the path
+        assert_eq!(info.trajectory.len(), 4);
+    }
+    assert_eq!(s.iterations(), 8);
+    // a path has at least one step, and a size is above zero
+    s.set_n_leapfrog(0);
+    s.set_step_size(0.0);
+    assert_eq!(s.step_recorded(&mut rng, &model).trajectory.len(), 2);
+    assert!(s.step_size() > 0.0);
+}
+
+#[test]
+fn a_model_with_nothing_continuous_is_drawn_from_its_prior() {
+    let coin = || sample(addr!("heads"), Bernoulli::new(0.25).unwrap());
+    let mut rng = StdRng::seed_from_u64(6);
+    let mut s = HmcSession::new(&mut rng, &coin, 10, HMCConfig::default());
+    assert!(s.sites().is_empty() && s.position().is_empty());
+    let mut heads = 0;
+    for i in 1..=4000 {
+        let info = s.step(&mut rng, &coin);
+        assert!(info.accepted && !info.divergent && info.accept_prob == 1.0);
+        assert_eq!(s.iterations(), i);
+        let p: f64 = if *s.result() { 0.25 } else { 0.75 };
+        assert!((s.trace().total_log_weight() - p.ln()).abs() < 1e-12);
+        heads += u32::from(*s.result());
+    }
+    // four standard errors of a rate of a quarter
+    assert!((f64::from(heads) / 4000.0 - 0.25).abs() < 0.028, "{heads}");
+}
