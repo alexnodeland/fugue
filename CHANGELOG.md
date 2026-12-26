@@ -12,6 +12,17 @@ For the initial 0.1.0 release notes, see `.github/CHANGELOG.md`.
 
 ### Added
 
+- **HMC on unconstrained coordinates: `hmc_chain_unconstrained`,
+  `HmcSession::unconstrained` and `Unconstrained`.** A positive site moves by
+  its logarithm and one between two bounds by its logit, with the logarithm of
+  the slope added to the target, so the posterior is unchanged. `hmc_chain`
+  steps over a bound and rejects the path, and on the way runs the model with
+  the value outside: `Normal::new(mu, s).unwrap()` with a latent scale `s`
+  panics there. On these coordinates that value is never tried. For a model
+  the map is read from each site's `Distribution::support` as the program
+  comes to it, so a bound may be another site. `Unconstrained` does the same
+  for a `LogDensity`. `hmc_chain` is unchanged.
+
 - **HMC over a density that the caller supplies with its gradient:
   `LogDensity`, `HmcDensitySession` and `hmc_density_chain`.** `hmc_chain`
   runs the model `2·d` times for each force, since a model is a closure that
